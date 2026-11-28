@@ -78,19 +78,27 @@
         const pxData: LineData[] = res.history.map((p) => ({ time: p.time as Time, value: p.close }));
         const fData: LineData[] = [];
         const markers: SeriesMarker<Time>[] = [];
-        let prevSig: string | null = null;
+        let prevPos = res.history.length > 0 ? res.history[0].position : 0;
         for (const p of res.history) {
           if (p.forecast_price !== null) fData.push({ time: p.time as Time, value: p.forecast_price });
-          if (p.signal && p.signal !== prevSig && p.signal !== 'HOLD') {
+          if (prevPos < 0.5 && p.position > 0.5) {
             markers.push({
               time: p.time as Time,
-              position: p.signal === 'BUY' ? 'belowBar' : 'aboveBar',
-              color: p.signal === 'BUY' ? '#10b981' : '#f43f5e',
-              shape: p.signal === 'BUY' ? 'arrowUp' : 'arrowDown',
-              text: p.signal,
+              position: 'belowBar',
+              color: '#10b981',
+              shape: 'arrowUp',
+              text: 'BUY',
+            });
+          } else if (prevPos > 0.5 && p.position < 0.5) {
+            markers.push({
+              time: p.time as Time,
+              position: 'aboveBar',
+              color: '#f43f5e',
+              shape: 'arrowDown',
+              text: 'SELL',
             });
           }
-          if (p.signal) prevSig = p.signal;
+          prevPos = p.position;
         }
         priceSeries.setData(pxData);
         markersPlugin.setMarkers(markers);

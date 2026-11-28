@@ -298,24 +298,24 @@ pub fn evaluate_supply_chain_lead_lag(
             };
             let prev_pos = cur_pos;
             // Strict non-pyramiding state transition: max 1.0x position
-            let action = match (prev_pos > 0.5, sig) {
+            let (eff_sig, action) = match (prev_pos > 0.5, sig) {
                 (false, TradeSignal::Buy) => {
                     cur_pos = 1.0;
                     total_trades += 1;
-                    Some("BUY_ENTRY")
+                    (TradeSignal::Buy, Some("BUY_ENTRY"))
                 }
                 (true, TradeSignal::Sell) => {
                     cur_pos = 0.0;
                     total_trades += 1;
-                    Some("SELL_EXIT")
+                    (TradeSignal::Sell, Some("SELL_EXIT"))
                 }
-                _ => None,
+                _ => (TradeSignal::Hold, None),
             };
             if let Some(act) = action {
                 events.push(RecentSignalEvent {
                     time: dates[t].format("%Y-%m-%d").to_string(),
                     action: act.to_string(),
-                    signal: sig,
+                    signal: eff_sig,
                     price: close[t],
                     forecast_ret_pct: p_pct,
                     position_after: cur_pos,
@@ -323,7 +323,7 @@ pub fn evaluate_supply_chain_lead_lag(
             }
             pred_ret[t] = Some(p_pct);
             pred_px[t] = Some(close[t] * p_log.exp());
-            sigs[t] = Some(sig);
+            sigs[t] = Some(eff_sig);
             positions[t] = cur_pos;
             if y[t].is_finite() {
                 oos_p.push(p_log);
