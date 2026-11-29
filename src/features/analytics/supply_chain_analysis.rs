@@ -97,6 +97,7 @@ pub fn evaluate_supply_chain_lead_lag(
     target_candles: &[AggregatorCandle],
     supplier_candles: &[(String, Vec<AggregatorCandle>)],
     tnx_candles: &[AggregatorCandle],
+    shy_candles: &[AggregatorCandle],
 ) -> Result<SupplyChainAnalysisResponse, String> {
     let mut raw_map = BTreeMap::new();
     for c in target_candles {
@@ -220,13 +221,19 @@ pub fn evaluate_supply_chain_lead_lag(
     let survivor_count = all_rows.iter().filter(|r| r.1.status == "SURVIVED").count();
 
     let tnx_px = align_closes(&dates, tnx_candles);
+    let shy_px = align_closes(&dates, shy_candles);
     let mut rate_shock_blocked = vec![false; n];
     for t in 22..n {
-        let prev = tnx_px[t - 1];
-        let base = tnx_px[t - 22];
-        if prev.is_finite() && base.is_finite() && base > 0.0 {
-            rate_shock_blocked[t] = (prev / base - 1.0) * 100.0 >= 10.0;
-        }
+        let tnx_hit = tnx_px[t - 1].is_finite()
+            && tnx_px[t - 22].is_finite()
+            && tnx_px[t - 22] > 0.0
+            && (tnx_px[t - 1] / tnx_px[t - 22] - 1.0) * 100.0 >= 10.0;
+        let shy_hit = t >= 64
+            && shy_px[t - 1].is_finite()
+            && shy_px[t - 64].is_finite()
+            && shy_px[t - 64] > 0.0
+            && (shy_px[t - 1] / shy_px[t - 64] - 1.0) * 100.0 <= -1.0;
+        rate_shock_blocked[t] = tnx_hit || shy_hit;
     }
 
     let wf = run_causal_walkforward(&dates, &close, &y, h, eff_run_start, &wf_cands, &rate_shock_blocked);
