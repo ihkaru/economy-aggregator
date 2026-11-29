@@ -12,6 +12,9 @@ use crate::features::analytics::smh_predictive::TradeSignal;
 use crate::features::analytics::smh_predictive_math::{
     align_closes, compute_perf_metrics, lag_vec, log_ret, newey_west_t_1d, pearson_r, rolling_z,
 };
+use crate::features::analytics::supply_chain_walkforward::{
+    run_causal_walkforward, WalkForwardCandidate,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupplyChainLagRow {
@@ -201,144 +204,62 @@ pub fn evaluate_supply_chain_lead_lag(
         }
     }
 
+    let wf_cands: Vec<WalkForwardCandidate> = all_rows
+        .iter()
+        .map(|(_, row, vec)| WalkForwardCandidate {
+            feature: row.feature.clone(),
+            lag_days: row.lag_days,
+            values: vec.clone(),
+        })
+        .collect();
+
     all_rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let survivor_count = all_rows.iter().filter(|r| r.1.status == "SURVIVED").count();
 
-    // Pick best causal feature (prefer top SURVIVED, else top overall)
-    let best_x = all_rows.first().map(|r| r.2.clone()).unwrap_or_else(|| vec![f64::NAN; n]);
-    let best_row = all_rows.first().map(|r| r.1.clone());
-
-    // Strictly causal expanding univariate OLS/Ridge + Non-Pyramiding State Machine (pos in {0.0, 1.0})
-    let mut pred_ret = vec![None; n];
-    let mut pred_px = vec![None; n];
-    let mut sigs = vec![None; n];
-    let mut positions = vec![0.0_f64; n];
-    let mut oos_p = Vec::new();
-    let mut oos_a = Vec::new();
-    let mut oos_m = Vec::new();
-    let mut strat_daily_rets = Vec::new(); let mut bh_daily_rets = Vec::new();
-    let mut events: Vec<RecentSignalEvent> = Vec::new();
-    let mut x_tr = Vec::new(); let mut y_tr = Vec::new();
-    const FEE_BUY: f64 = 0.004; const FEE_SELL: f64 = 0.004;
-    let mut cur_pos = 0.0_f64; let mut total_trades = 0usize;
-    let mut backtest_start_date: Option<String> = None;
-
-    for t in 0..n {
-        let mut fee_today = 0.0_f64;
-        let prev_pos_day = cur_pos;
-        if t >= h {
-            let k = t - h;
-            if best_x[k].is_finite() && y[k].is_finite() {
-                x_tr.push(best_x[k]);
-                y_tr.push(y[k]);
-            }
-        }
-        if x_tr.len() >= 250 && best_x[t].is_finite() && dates[t] >= eff_run_start {
-            if backtest_start_date.is_none() {
-                backtest_start_date = Some(dates[t].format("%Y-%m-%d").to_string());
-            }
-            let m = x_tr.len() as f64;
-            let mx = x_tr.iter().sum::<f64>() / m;
-            let my = y_tr.iter().sum::<f64>() / m;
-            let vx = x_tr.iter().map(|&v| (v - mx).powi(2)).sum::<f64>() + 120.0;
-            let cov = x_tr.iter().zip(y_tr.iter()).map(|(&xi, &yi)| (xi - mx) * (yi - my)).sum::<f64>();
-            let p_log = my + (cov / vx) * (best_x[t] - mx);
-            let p_pct = (p_log.exp() - 1.0) * 100.0;
-            // Require > 0.80% round-trip fee breakeven (0.85%) to enter BUY
-            let sig = if p_pct >= 0.85 {
-                TradeSignal::Buy
-            } else if p_pct <= -0.25 {
-                TradeSignal::Sell
-            } else {
-                TradeSignal::Hold
-            };
-            let prev_pos = cur_pos;
-            // Strict non-pyramiding state transition: max 1.0x position
-            let (eff_sig, action) = match (prev_pos > 0.5, sig) {
-                (false, TradeSignal::Buy) => {
-                    cur_pos = 1.0;
-                    total_trades += 1;
-                    fee_today = FEE_BUY;
-                    (TradeSignal::Buy, Some("BUY_ENTRY"))
-                }
-                (true, TradeSignal::Sell) => {
-                    cur_pos = 0.0;
-                    total_trades += 1;
-                    fee_today = FEE_SELL;
-                    (TradeSignal::Sell, Some("SELL_EXIT"))
-                }
-                _ => (TradeSignal::Hold, None),
-            };
-            if let Some(act) = action {
-                events.push(RecentSignalEvent {
-                    time: dates[t].format("%Y-%m-%d").to_string(),
-                    action: act.to_string(),
-                    signal: eff_sig,
-                    price: close[t],
-                    forecast_ret_pct: p_pct,
-                    position_after: cur_pos,
-                });
-            }
-            pred_ret[t] = Some(p_pct);
-            pred_px[t] = Some(close[t] * p_log.exp());
-            sigs[t] = Some(eff_sig);
-            positions[t] = cur_pos;
-            if y[t].is_finite() {
-                oos_p.push(p_log);
-                oos_a.push(y[t]);
-                oos_m.push(my);
-            }
-        }
-        if t > 0 && backtest_start_date.is_some() {
-            let r_day = close[t] / close[t - 1] - 1.0;
-            strat_daily_rets.push(prev_pos_day * r_day - fee_today);
-            bh_daily_rets.push(r_day);
-        }
-    }
-    if strat_daily_rets.len() < 20 {
+    let wf = run_causal_walkforward(&dates, &close, &y, h, eff_run_start, &wf_cands);
+    if wf.strat_daily_rets.len() < 20 {
         return Err(format!(
             "Run start date ({}) leaves only {} tradable days after model warmup (need >= 20).",
-            eff_run_start, strat_daily_rets.len()
+            eff_run_start, wf.strat_daily_rets.len()
         ));
     }
     let (strategy_sortino, strategy_sharpe, strategy_max_dd_pct, strategy_pnl_pct, strategy_cagr_pct) =
-        compute_perf_metrics(&strat_daily_rets);
+        compute_perf_metrics(&wf.strat_daily_rets);
     let (buy_hold_sortino, buy_hold_sharpe, buy_hold_max_dd_pct, buy_hold_pnl_pct, buy_hold_cagr_pct) =
-        compute_perf_metrics(&bh_daily_rets);
-    events.reverse();
-    let recent_signals: Vec<RecentSignalEvent> = events.into_iter().take(12).collect();
+        compute_perf_metrics(&wf.bh_daily_rets);
+    let recent_signals: Vec<RecentSignalEvent> = wf.events;
 
-    let mse_m = oos_p.iter().zip(&oos_a).map(|(p, a)| (a - p).powi(2)).sum::<f64>() / (oos_a.len().max(1) as f64);
-    let mse_b = oos_m.iter().zip(&oos_a).map(|(m, a)| (a - m).powi(2)).sum::<f64>() / (oos_a.len().max(1) as f64);
+    let mse_m = wf.oos_p.iter().zip(&wf.oos_a).map(|(p, a)| (a - p).powi(2)).sum::<f64>() / (wf.oos_a.len().max(1) as f64);
+    let mse_b = wf.oos_m.iter().zip(&wf.oos_a).map(|(m, a)| (a - m).powi(2)).sum::<f64>() / (wf.oos_a.len().max(1) as f64);
     let oos_r2_pct = if mse_b > 1e-15 { (1.0 - mse_m / mse_b) * 100.0 } else { 0.0 };
-    let da_pct = if !oos_p.is_empty() {
-        oos_p.iter().zip(&oos_a).filter(|(&p, &a)| (p > 0.0) == (a > 0.0)).count() as f64 / (oos_p.len() as f64) * 100.0
+    let da_pct = if !wf.oos_p.is_empty() {
+        wf.oos_p.iter().zip(&wf.oos_a).filter(|(&p, &a)| (p > 0.0) == (a > 0.0)).count() as f64 / (wf.oos_p.len() as f64) * 100.0
     } else { 0.0 };
-    let up_pct = if !oos_a.is_empty() {
-        oos_a.iter().filter(|&&a| a > 0.0).count() as f64 / (oos_a.len() as f64) * 100.0
+    let up_pct = if !wf.oos_a.is_empty() {
+        wf.oos_a.iter().filter(|&&a| a > 0.0).count() as f64 / (wf.oos_a.len() as f64) * 100.0
     } else { 0.0 };
 
     let last = n - 1;
-    let last_ret = pred_ret[last].unwrap_or(0.0);
-    let last_sig = sigs[last].unwrap_or(TradeSignal::Hold);
-    let last_pos = positions[last];
-    let reason = match &best_row {
-        Some(r) => match last_sig {
+    let last_ret = wf.pred_ret[last].unwrap_or(0.0);
+    let last_sig = wf.sigs[last].unwrap_or(TradeSignal::Hold);
+    let last_pos = wf.positions[last];
+    let reason = match &wf.active_feature {
+        Some((feat, lag_d, r_c)) => match last_sig {
             TradeSignal::Buy => format!(
-                "Enter 1.0x Long — {} (lag {}d, OOS r={:+.2}) projects {:+.2}% over {}d (clears 0.8% fee)",
-                r.feature, r.lag_days, r.r_oos, last_ret, h
+                "Enter 1.0x Long — {} (lag {}d, causal r={:+.2}) projects {:+.2}% over {}d (clears 0.8% fee)",
+                feat, lag_d, r_c, last_ret, h
             ),
             TradeSignal::Sell => format!(
-                "Exit to Cash — {} (lag {}d, OOS r={:+.2}) projects {:+.2}% over {}d",
-                r.feature, r.lag_days, r.r_oos, last_ret, h
+                "Exit to Cash — {} (lag {}d, causal r={:+.2}) projects {:+.2}% over {}d",
+                feat, lag_d, r_c, last_ret, h
             ),
             TradeSignal::Hold if last_pos > 0.5 => format!(
                 "Hold 1.0x Long (no pyramiding) — {} (lag {}d) projects {:+.2}% over {}d",
-                r.feature, r.lag_days, last_ret, h
+                feat, lag_d, last_ret, h
             ),
             TradeSignal::Hold => format!(
                 "Stay in Cash (0.0x) — {} (lag {}d) projects {:+.2}% (needs >= +0.85% to clear 0.8% fee)",
-                r.feature, r.lag_days, last_ret
+                feat, lag_d, last_ret
             ),
         },
         None => "Insufficient supplier history".to_string(),
@@ -350,13 +271,16 @@ pub fn evaluate_supply_chain_lead_lag(
         .map(|i| SupplyChainSeriesPoint {
             time: dates[i].format("%Y-%m-%d").to_string(),
             close: close[i],
-            forecast_price: pred_px[i],
-            signal: sigs[i],
-            position: positions[i],
+            forecast_price: wf.pred_px[i],
+            signal: wf.sigs[i],
+            position: wf.positions[i],
         })
         .collect();
 
     let lag_matrix = all_rows.into_iter().take(18).map(|(_, row, _)| row).collect();
+    let total_trades = wf.total_trades;
+    let backtest_start_date = wf.backtest_start_date;
+    let forecast_price = wf.pred_px[last].unwrap_or(close[last]);
     Ok(SupplyChainAnalysisResponse {
         target: target.to_string(),
         earliest_available_date: earliest_avail.format("%Y-%m-%d").to_string(),
@@ -367,14 +291,14 @@ pub fn evaluate_supply_chain_lead_lag(
         horizon_days: h,
         latest_price: close[last],
         signal: last_sig,
-        current_position: positions[last],
+        current_position: last_pos,
         no_pyramiding_enforced: true,
         fee_buy_pct: 0.4,
         fee_sell_pct: 0.4,
         round_trip_breakeven_pct: 0.8,
         signal_reason: reason,
         forecast_ret_pct: last_ret,
-        forecast_price: pred_px[last].unwrap_or(close[last]),
+        forecast_price,
         oos_r2_pct,
         directional_accuracy_pct: da_pct,
         baseline_up_rate_pct: up_pct,

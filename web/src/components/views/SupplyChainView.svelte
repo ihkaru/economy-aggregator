@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
   import { createSupplyChainChart, type SupplyChainChartHandle } from '../../lib/supply_chain_chart';
+  import SupplyChainSignalsTable from './SupplyChainSignalsTable.svelte';
   import {
     deleteSupplyChainEdge,
     fetchSupplyChainAnalysis,
@@ -83,12 +84,7 @@
   }
 
   async function loadAnalysis(target = selectedTarget) {
-    const changedTarget = target !== selectedTarget;
     selectedTarget = target;
-    if (changedTarget) {
-      dataStartDate = '';
-      runStartDate = '';
-    }
     const clientErr = validateDates();
     if (clientErr) {
       errorMsg = clientErr;
@@ -115,6 +111,7 @@
   function resetDates() {
     dataStartDate = '';
     runStartDate = '';
+    loadLeaderboard();
     loadAnalysis(selectedTarget);
   }
 
@@ -145,10 +142,15 @@
   }
 
   async function loadLeaderboard() {
+    const clientErr = validateDates();
+    if (clientErr) {
+      errorMsg = clientErr;
+      return;
+    }
     try {
-      leaderboard = await fetchSupplyChainLeaderboard(horizon);
-    } catch {
-      // keep existing leaderboard if transient error
+      leaderboard = await fetchSupplyChainLeaderboard(horizon, dataStartDate, runStartDate);
+    } catch (e: any) {
+      errorMsg = e?.message || 'Failed to load leaderboard';
     }
   }
 
@@ -157,7 +159,7 @@
     try {
       const [g, lb] = await Promise.all([
         fetchSupplyChainGraph(),
-        fetchSupplyChainLeaderboard(horizon),
+        fetchSupplyChainLeaderboard(horizon, dataStartDate, runStartDate),
       ]);
       graph = g;
       leaderboard = lb;
@@ -215,7 +217,7 @@
         <input type="date" class="inp" bind:value={dataStartDate} min={analysis?.earliest_available_date} max={analysis?.latest_available_date} />
         <span class="tag">Run From</span>
         <input type="date" class="inp" bind:value={runStartDate} min={dataStartDate || analysis?.earliest_available_date} max={analysis?.latest_available_date} />
-        <button class="add-btn" on:click={() => loadAnalysis(selectedTarget)}>APPLY</button>
+        <button class="add-btn" on:click={() => { loadLeaderboard(); loadAnalysis(selectedTarget); }}>APPLY</button>
         <button class="ctrl-btn" on:click={resetDates}>RESET</button>
       </div>
     </div>
@@ -363,6 +365,7 @@
           </div>
         </div>
       {/if}
+      <SupplyChainSignalsTable signals={leaderboard?.all_signals ?? []} {selectedTarget} onSelectTarget={(t) => loadAnalysis(t)} />
     </div>
   {/if}
 </div>

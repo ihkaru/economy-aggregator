@@ -105,14 +105,27 @@ export interface SupplyChainLeaderboardRow {
   last_event_action: string;
 }
 
+export interface CrossTickerSignalEvent {
+  target: string;
+  time: string;
+  action: string;
+  signal: 'BUY' | 'HOLD' | 'SELL';
+  price: number;
+  forecast_ret_pct: number;
+  position_after: number;
+}
+
 export interface SupplyChainLeaderboardResponse {
   horizon_days: number;
+  data_start_date?: string | null;
+  run_start_date?: string | null;
   fee_buy_pct: number;
   fee_sell_pct: number;
   round_trip_breakeven_pct: number;
   no_pyramiding_enforced: boolean;
   top5_by_sortino: string[];
   rows: SupplyChainLeaderboardRow[];
+  all_signals: CrossTickerSignalEvent[];
 }
 
 const API_BASE = typeof window !== 'undefined' ? '' : 'http://127.0.0.1:8080';
@@ -176,9 +189,13 @@ export async function fetchSupplyChainAnalysis(
 }
 
 export async function fetchSupplyChainLeaderboard(
-  horizon: number = 21
+  horizon: number = 21,
+  dataStart?: string,
+  runStart?: string
 ): Promise<SupplyChainLeaderboardResponse> {
   const params = new URLSearchParams({ horizon: String(horizon) });
+  if (dataStart?.trim()) params.set('data_start', dataStart.trim());
+  if (runStart?.trim()) params.set('run_start', runStart.trim());
   const res = await scFetch(`${API_BASE}/v1/analytics/supply-chain/leaderboard?${params.toString()}`);
   if (!res.ok) throw new Error(await res.text());
   const body = await res.json();

@@ -27,6 +27,7 @@ pub mod synthetic_bond;
 pub mod smh_predictive;
 mod smh_predictive_math;
 pub mod supply_chain_analysis;
+mod supply_chain_walkforward;
 
 pub use bitemporal::{MacroVintageRecord, PointInTimeEngine, VintageStage};
 pub use calendar_aligner::{AlignedPanel, TradingCalendarAligner};

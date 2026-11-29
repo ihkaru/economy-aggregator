@@ -108,6 +108,15 @@ pub async fn delete_supply_chain_edge_handler(
     })))
 }
 
+fn parse_opt_date(raw: Option<&str>, label: &str) -> Result<Option<NaiveDate>, (StatusCode, String)> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .map(Some)
+            .map_err(|_| (StatusCode::BAD_REQUEST, format!("Invalid {} date '{}', expected YYYY-MM-DD", label, s))),
+    }
+}
+
 pub async fn query_supply_chain_analysis_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SupplyChainAnalysisQuery>,
@@ -120,14 +129,6 @@ pub async fn query_supply_chain_analysis_handler(
         Some("3y") => 365 * 3,
         Some("all") => 365 * 10,
         _ => 365,
-    };
-    let parse_opt_date = |raw: Option<&str>, label: &str| -> Result<Option<NaiveDate>, (StatusCode, String)> {
-        match raw.map(str::trim).filter(|s| !s.is_empty()) {
-            None => Ok(None),
-            Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                .map(Some)
-                .map_err(|_| (StatusCode::BAD_REQUEST, format!("Invalid {} date '{}', expected YYYY-MM-DD", label, s))),
-        }
     };
     let as_of = parse_opt_date(q.as_of.as_deref(), "as_of")?.unwrap_or_else(|| Utc::now().date_naive());
     let data_start = parse_opt_date(q.data_start.as_deref(), "data_start")?;
@@ -150,16 +151,17 @@ pub async fn query_supply_chain_leaderboard_handler(
     Query(q): Query<SupplyChainAnalysisQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let horizon = q.horizon.unwrap_or(21).clamp(5, 21);
-    let as_of = match q.as_of.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        None => Utc::now().date_naive(),
-        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid as_of date".to_string()))?,
-    };
+    let as_of = parse_opt_date(q.as_of.as_deref(), "as_of")?.unwrap_or_else(|| Utc::now().date_naive());
+    let data_start = parse_opt_date(q.data_start.as_deref(), "data_start")?;
+    let run_start = parse_opt_date(q.run_start.as_deref(), "run_start")?;
     let lake_dir = state.config.lake_dir.clone();
-    let lb = tokio::task::spawn_blocking(move || {
-        build_supply_chain_leaderboard(&lake_dir, as_of, horizon)
+    let res = tokio::task::spawn_blocking(move || {
+        build_supply_chain_leaderboard(&lake_dir, as_of, data_start, run_start, horizon)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(serde_json::json!({ "success": true, "leaderboard": lb })))
+    match res {
+        Ok(lb) => Ok(Json(serde_json::json!({ "success": true, "leaderboard": lb }))),
+        Err(msg) => Err((StatusCode::BAD_REQUEST, msg)),
+    }
 }
