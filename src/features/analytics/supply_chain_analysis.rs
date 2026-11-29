@@ -94,6 +94,7 @@ pub fn evaluate_supply_chain_lead_lag(
     range_days: usize,
     target_candles: &[AggregatorCandle],
     supplier_candles: &[(String, Vec<AggregatorCandle>)],
+    tnx_candles: &[AggregatorCandle],
 ) -> Result<SupplyChainAnalysisResponse, String> {
     let mut raw_map = BTreeMap::new();
     for c in target_candles {
@@ -216,7 +217,17 @@ pub fn evaluate_supply_chain_lead_lag(
     all_rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let survivor_count = all_rows.iter().filter(|r| r.1.status == "SURVIVED").count();
 
-    let wf = run_causal_walkforward(&dates, &close, &y, h, eff_run_start, &wf_cands);
+    let tnx_px = align_closes(&dates, tnx_candles);
+    let mut rate_shock_blocked = vec![false; n];
+    for t in 22..n {
+        let prev = tnx_px[t - 1];
+        let base = tnx_px[t - 22];
+        if prev.is_finite() && base.is_finite() && base > 0.0 {
+            rate_shock_blocked[t] = (prev / base - 1.0) * 100.0 >= 10.0;
+        }
+    }
+
+    let wf = run_causal_walkforward(&dates, &close, &y, h, eff_run_start, &wf_cands, &rate_shock_blocked);
     if wf.strat_daily_rets.len() < 20 {
         return Err(format!(
             "Run start date ({}) leaves only {} tradable days after model warmup (need >= 20).",
@@ -256,6 +267,10 @@ pub fn evaluate_supply_chain_lead_lag(
             TradeSignal::Hold if last_pos > 0.5 => format!(
                 "Hold 1.0x Long (no pyramiding) — {} (lag {}d) projects {:+.2}% over {}d",
                 feat, lag_d, last_ret, h
+            ),
+            TradeSignal::Hold if wf.last_buy_blocked_by_rate_shock => format!(
+                "Blocked BUY (0.0x) — US10Y (^TNX) t-1 surged >= +10%/21d (rate-shock guard); {} projected {:+.2}%",
+                feat, last_ret
             ),
             TradeSignal::Hold => format!(
                 "Stay in Cash (0.0x) — {} (lag {}d) projects {:+.2}% (needs >= +0.85% to clear 0.8% fee)",

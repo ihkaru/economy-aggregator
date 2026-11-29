@@ -195,6 +195,7 @@ pub fn build_supply_chain_analysis(
         .filter(|(_, cs)| !cs.is_empty())
         .collect();
 
+    let tnx_candles = read_px("^TNX");
     evaluate_supply_chain_lead_lag(
         &tgt,
         as_of,
@@ -204,5 +205,6 @@ pub fn build_supply_chain_analysis(
         range_days,
         &target_candles,
         &supplier_candles,
+        &tnx_candles,
     )
 }

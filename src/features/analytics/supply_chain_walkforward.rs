@@ -30,6 +30,7 @@ pub struct WalkForwardOutput {
     pub total_trades: usize,
     pub backtest_start_date: Option<String>,
     pub active_feature: Option<(String, usize, f64)>,
+    pub last_buy_blocked_by_rate_shock: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -78,6 +79,7 @@ pub fn run_causal_walkforward(
     h: usize,
     eff_run_start: NaiveDate,
     cands: &[WalkForwardCandidate],
+    rate_shock_blocked: &[bool],
 ) -> WalkForwardOutput {
     let n = dates.len();
     let mut stats = vec![RunningStats::default(); cands.len()];
@@ -97,8 +99,10 @@ pub fn run_causal_walkforward(
     let mut total_trades = 0usize;
     let mut backtest_start_date: Option<String> = None;
     let mut active_feature: Option<(String, usize, f64)> = None;
+    let mut last_buy_blocked_by_rate_shock = false;
 
     for t in 0..n {
+        last_buy_blocked_by_rate_shock = false;
         let mut fee_today = 0.0_f64;
         let prev_pos_day = cur_pos;
         if t >= h {
@@ -140,8 +144,13 @@ pub fn run_causal_walkforward(
                     TradeSignal::Hold
                 };
                 let prev_pos = cur_pos;
-                // Strict non-pyramiding state transition: max 1.0x position
+                let blocked_buy = rate_shock_blocked.get(t).copied().unwrap_or(false);
+                // Strict non-pyramiding state transition: max 1.0x position; block new BUY under t-1 rate shock
                 let (eff_sig, action) = match (prev_pos > 0.5, sig) {
+                    (false, TradeSignal::Buy) if blocked_buy => {
+                        last_buy_blocked_by_rate_shock = true;
+                        (TradeSignal::Hold, None)
+                    }
                     (false, TradeSignal::Buy) => {
                         cur_pos = 1.0;
                         total_trades += 1;
@@ -198,6 +207,7 @@ pub fn run_causal_walkforward(
         total_trades,
         backtest_start_date,
         active_feature,
+        last_buy_blocked_by_rate_shock,
     }
 }
 
@@ -225,11 +235,31 @@ mod tests {
             lag_days: 5,
             values: (0..n).map(|i| ((i as f64) * 0.05).cos() * 0.04).collect(),
         }];
-        let out_a = run_causal_walkforward(&dates, &close_a, &mk_y(&close_a), h, dates[280], &cands);
-        let out_b = run_causal_walkforward(&dates, &close_b, &mk_y(&close_b), h, dates[280], &cands);
+        let no_shock = vec![false; n];
+        let out_a = run_causal_walkforward(&dates, &close_a, &mk_y(&close_a), h, dates[280], &cands, &no_shock);
+        let out_b = run_causal_walkforward(&dates, &close_b, &mk_y(&close_b), h, dates[280], &cands, &no_shock);
         for t in 0..=320 {
             assert_eq!(out_a.pred_ret[t], out_b.pred_ret[t], "lookahead leak at t={t}");
             assert_eq!(out_a.sigs[t], out_b.sigs[t], "signal leak at t={t}");
         }
+    }
+
+    #[test]
+    fn test_rate_shock_guard_blocks_buy_entry() {
+        let base = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+        let n = 350usize;
+        let dates: Vec<NaiveDate> = (0..n).map(|i| base + chrono::Duration::days(i as i64)).collect();
+        let close: Vec<f64> = (0..n).map(|i| 100.0 * (1.005_f64).powi(i as i32)).collect();
+        let h = 21usize;
+        let y: Vec<f64> = (0..n).map(|i| if i + h < n { (close[i + h] / close[i]).ln() } else { f64::NAN }).collect();
+        let cands = vec![WalkForwardCandidate {
+            feature: "SUP_r21".to_string(),
+            lag_days: 5,
+            values: (0..n).map(|i| 0.05 + (i as f64) * 0.0001).collect(),
+        }];
+        let all_shock = vec![true; n];
+        let out = run_causal_walkforward(&dates, &close, &y, h, dates[280], &cands, &all_shock);
+        assert_eq!(out.total_trades, 0, "rate-shock guard should block all BUY entries");
+        assert!(out.positions.iter().all(|&p| p == 0.0));
     }
 }
