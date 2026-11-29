@@ -74,6 +74,8 @@ export interface SupplyChainAnalysisResponse {
   buy_hold_cagr_pct: number;
   strategy_max_dd_pct: number;
   buy_hold_max_dd_pct: number;
+  strategy_max_underwater_days: number;
+  buy_hold_max_underwater_days: number;
   total_trades: number;
   survivor_count: number;
   lag_matrix: SupplyChainLagRow[];
@@ -99,6 +101,8 @@ export interface SupplyChainLeaderboardRow {
   buy_hold_cagr_pct: number;
   strategy_max_dd_pct: number;
   buy_hold_max_dd_pct: number;
+  strategy_max_underwater_days: number;
+  buy_hold_max_underwater_days: number;
   oos_r2_pct: number;
   total_trades: number;
   last_event_date: string;

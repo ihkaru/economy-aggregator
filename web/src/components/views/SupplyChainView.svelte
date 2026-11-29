@@ -266,9 +266,9 @@
         <div class="kpi-sub">Buy &amp; Hold: {analysis.buy_hold_sharpe.toFixed(2)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-lbl">MAX DRAWDOWN</div>
-        <div class="kpi-val st-bad">{analysis.strategy_max_dd_pct.toFixed(1)}%</div>
-        <div class="kpi-sub">Buy &amp; Hold: {analysis.buy_hold_max_dd_pct.toFixed(1)}% · From {analysis.backtest_start_date}</div>
+        <div class="kpi-lbl">MAX DRAWDOWN &amp; UNDERWATER</div>
+        <div class="kpi-val st-bad">{analysis.strategy_max_dd_pct.toFixed(1)}% · {analysis.strategy_max_underwater_days}d</div>
+        <div class="kpi-sub">B&amp;H: {analysis.buy_hold_max_dd_pct.toFixed(1)}% · {analysis.buy_hold_max_underwater_days}d underwater</div>
       </div>
     </div>
 
@@ -276,7 +276,6 @@
       <div class="tag" style="margin-bottom:6px;display:inline-block;">Blue: {analysis.target} Close · Amber Dashed: {analysis.horizon_days}D Model Forecast · Arrows: Non-Pyramiding BUY / SELL Transitions</div>
       <div class="chart-canvas" bind:this={chartContainer}></div>
     </div>
-
     <div class="bottom-grid">
       <div class="panel-card">
         <div class="p-title">SUPPLY-CHAIN DRIVERS FOR {selectedTarget} (AUTO-SAVED &amp; SUBSCRIBED)</div>
@@ -343,7 +342,7 @@
           <div class="p-title">20 TECH LEADERBOARD · RANKED BY NET SORTINO ({leaderboard.horizon_days}D · {leaderboard.round_trip_breakeven_pct.toFixed(1)}% RT FEE)</div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>#</th><th>Target</th><th>Signal</th><th>Sortino</th><th>Sharpe</th><th>CAGR</th><th>MaxDD</th><th>Net PnL</th><th>B&amp;H PnL</th><th>Run From</th><th>Last Trade</th></tr></thead>
+              <thead><tr><th>#</th><th>Target</th><th>Signal</th><th>Sortino</th><th>Sharpe</th><th>CAGR</th><th>MaxDD</th><th>Underwater</th><th>Net PnL</th><th>B&amp;H PnL</th><th>Run From</th><th>Last Trade</th></tr></thead>
               <tbody>
                 {#each leaderboard.rows as r, idx}
                   <tr class="click-row" class:sel-row={r.target === selectedTarget} on:click={() => loadAnalysis(r.target)}>
@@ -354,6 +353,7 @@
                     <td>{r.strategy_sharpe.toFixed(2)}</td>
                     <td class={r.strategy_cagr_pct >= 0 ? 'st-ok' : 'st-bad'}>{r.strategy_cagr_pct >= 0 ? '+' : ''}{r.strategy_cagr_pct.toFixed(1)}%</td>
                     <td>{r.strategy_max_dd_pct.toFixed(1)}%</td>
+                    <td title={`B&H: ${r.buy_hold_max_underwater_days}d`}>{r.strategy_max_underwater_days}d</td>
                     <td class={r.strategy_pnl_pct >= 0 ? 'st-ok' : 'st-bad'}>{r.strategy_pnl_pct >= 0 ? '+' : ''}{r.strategy_pnl_pct.toFixed(1)}%</td>
                     <td>{r.buy_hold_pnl_pct >= 0 ? '+' : ''}{r.buy_hold_pnl_pct.toFixed(1)}%</td>
                     <td>{r.backtest_start_date}</td>

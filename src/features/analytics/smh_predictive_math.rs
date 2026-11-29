@@ -189,10 +189,10 @@ pub(crate) fn max_drawdown_pct(rets: &[f64]) -> f64 {
     mdd
 }
 
-/// Returns `(sortino, sharpe, max_dd_pct, total_pnl_pct, cagr_pct)` from daily simple returns.
-pub(crate) fn compute_perf_metrics(daily_rets: &[f64]) -> (f64, f64, f64, f64, f64) {
+/// Returns `(sortino, sharpe, max_dd_pct, total_pnl_pct, cagr_pct, max_underwater_days)` from daily simple returns.
+pub(crate) fn compute_perf_metrics(daily_rets: &[f64]) -> (f64, f64, f64, f64, f64, usize) {
     if daily_rets.len() < 20 {
-        return (0.0, 0.0, 0.0, 0.0, 0.0);
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0);
     }
     let n = daily_rets.len() as f64;
     let mean = daily_rets.iter().sum::<f64>() / n;
@@ -203,15 +203,23 @@ pub(crate) fn compute_perf_metrics(daily_rets: &[f64]) -> (f64, f64, f64, f64, f
     let mut eq = 1.0_f64;
     let mut peak = 1.0_f64;
     let mut mdd = 0.0_f64;
+    let mut cur_uw = 0usize;
+    let mut max_uw = 0usize;
     for &r in daily_rets {
         eq *= 1.0 + r;
-        if eq > peak { peak = eq; }
+        if eq >= peak * (1.0 - 1e-12) {
+            if eq > peak { peak = eq; }
+            cur_uw = 0;
+        } else {
+            cur_uw += 1;
+            if cur_uw > max_uw { max_uw = cur_uw; }
+        }
         let dd = (eq / peak - 1.0) * 100.0;
         if dd < mdd { mdd = dd; }
     }
     let years = n / 252.0;
     let cagr = if eq > 0.0 && years > 0.05 { (eq.powf(1.0 / years) - 1.0) * 100.0 } else { 0.0 };
-    (sortino, sharpe, mdd, (eq - 1.0) * 100.0, cagr)
+    (sortino, sharpe, mdd, (eq - 1.0) * 100.0, cagr, max_uw)
 }
 
 pub(crate) fn log_ret(arr: &[f64], k: usize) -> Vec<f64> {

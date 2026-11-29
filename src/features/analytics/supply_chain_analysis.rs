@@ -78,6 +78,8 @@ pub struct SupplyChainAnalysisResponse {
     pub buy_hold_cagr_pct: f64,
     pub strategy_max_dd_pct: f64,
     pub buy_hold_max_dd_pct: f64,
+    pub strategy_max_underwater_days: usize,
+    pub buy_hold_max_underwater_days: usize,
     pub total_trades: usize,
     pub survivor_count: usize,
     pub lag_matrix: Vec<SupplyChainLagRow>,
@@ -234,9 +236,9 @@ pub fn evaluate_supply_chain_lead_lag(
             eff_run_start, wf.strat_daily_rets.len()
         ));
     }
-    let (strategy_sortino, strategy_sharpe, strategy_max_dd_pct, strategy_pnl_pct, strategy_cagr_pct) =
+    let (strategy_sortino, strategy_sharpe, strategy_max_dd_pct, strategy_pnl_pct, strategy_cagr_pct, strategy_max_underwater_days) =
         compute_perf_metrics(&wf.strat_daily_rets);
-    let (buy_hold_sortino, buy_hold_sharpe, buy_hold_max_dd_pct, buy_hold_pnl_pct, buy_hold_cagr_pct) =
+    let (buy_hold_sortino, buy_hold_sharpe, buy_hold_max_dd_pct, buy_hold_pnl_pct, buy_hold_cagr_pct, buy_hold_max_underwater_days) =
         compute_perf_metrics(&wf.bh_daily_rets);
     let recent_signals: Vec<RecentSignalEvent> = wf.events;
 
@@ -327,6 +329,8 @@ pub fn evaluate_supply_chain_lead_lag(
         buy_hold_cagr_pct,
         strategy_max_dd_pct,
         buy_hold_max_dd_pct,
+        strategy_max_underwater_days,
+        buy_hold_max_underwater_days,
         total_trades,
         survivor_count,
         lag_matrix,
