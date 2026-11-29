@@ -31,6 +31,7 @@
   let dataStartDate = '';
   let runStartDate = '2018-01-02';
   let logScale = true;
+  let signalFilter: 'ALL' | 'BALANCED' | 'GROWTH' = 'ALL';
 
   let registry: ShannonKellyPairRegistry | null = null;
   let leaderboard: ShannonKellyLeaderboardResponse | null = null;
@@ -40,7 +41,6 @@
   let lbLoading = false;
   let errorMsg: string | null = null;
 
-  // Add persistent pair form
   let newAssetB = '';
   let newSector = '';
   let newNotes = '';
@@ -76,13 +76,13 @@
     const earliest = data?.earliest_available_date;
     const latest = data?.latest_available_date;
     if (dataStartDate && earliest && dataStartDate < earliest) {
-      return `Sanity check failed: Data From (${dataStartDate}) is earlier than earliest overlapping bar (${earliest}).`;
+      return `Data From (${dataStartDate}) is earlier than earliest overlapping bar (${earliest}).`;
     }
     if (dataStartDate && runStartDate && runStartDate < dataStartDate) {
-      return `Sanity check failed: Run From (${runStartDate}) cannot be earlier than Data From (${dataStartDate}).`;
+      return `Run From (${runStartDate}) cannot be earlier than Data From (${dataStartDate}).`;
     }
     if (runStartDate && latest && runStartDate > latest) {
-      return `Sanity check failed: Run From (${runStartDate}) exceeds latest available bar (${latest}).`;
+      return `Run From (${runStartDate}) exceeds latest available bar (${latest}).`;
     }
     return null;
   }
@@ -136,7 +136,6 @@
         runStart: runStartDate || '2018-01-02',
       });
     } catch {
-      // Keep previous leaderboard on transient error
     } finally {
       lbLoading = false;
     }
@@ -191,6 +190,12 @@
     chartHandle?.setScaleMode(logScale);
   }
 
+  function signalTone(sig: string): string {
+    if (sig.includes('SHIELD') || sig.includes('FLAT') || sig.includes('EXIT')) return 'cash';
+    if (sig.includes('DUAL') || sig.includes('ENTER')) return 'active';
+    return 'partial';
+  }
+
   onMount(async () => {
     loadPrefs();
     try {
@@ -209,28 +214,30 @@
   }
 
   $: pairOptions = registry?.pairs.map((p) => p.asset_b) ?? ['BNBUSDT', 'LLY', 'PWR', 'AMD', 'AXON', 'GLD'];
-  $: recentEvents = data
+  $: historicalSignals = data
     ? [
         ...data.low_dd.series
           .filter((p) => p.event)
-          .map((p) => ({ preset: 'LOW-DD', ...p })),
+          .map((p) => ({ preset: 'BALANCED', label: 'Balanced 30/30', ...p })),
         ...data.high_cagr.series
           .filter((p) => p.event)
-          .map((p) => ({ preset: '40/40/20', ...p })),
+          .map((p) => ({ preset: 'GROWTH', label: 'Growth 40/40', ...p })),
       ]
+        .filter((ev) => signalFilter === 'ALL' || ev.preset === signalFilter)
         .sort((a, b) => b.date.localeCompare(a.date))
-        .slice(0, 20)
+        .slice(0, 60)
     : [];
 </script>
 
 <div class="sk-root">
+  <!-- Header & Window Controls -->
   <div class="sk-header">
     <div>
-      <h2 class="sk-title">Shannon's Demon &amp; Macro-Shield Portfolio</h2>
+      <h2 class="sk-title">Shannon &amp; Macro-Shield Signals ({assetA} + {assetB})</h2>
       <p class="sk-subtitle">
-        Strictly causal (&le; t-1) | 0.4% buy &amp; sell fee | 100% Cash escape | Persistent pair registry
+        Strictly causal (&le; t-1) | 0.4% fee | Dynamic Cash + Macro Shield
         {#if data}
-          | Window: {data.earliest_available_date} &rarr; {data.latest_available_date}
+          | Data: {data.earliest_available_date} &rarr; {data.latest_available_date}
         {/if}
       </p>
     </div>
@@ -292,7 +299,7 @@
       </label>
 
       <button class="sk-btn" on:click={refreshAll} disabled={loading}>
-        {loading ? 'RUNNING...' : 'APPLY'}
+        {loading ? 'LOADING...' : 'APPLY'}
       </button>
     </div>
   </div>
@@ -302,11 +309,11 @@
   {/if}
 
   {#if data}
-    <!-- Live Macro Shield Status -->
+    <!-- 1. SINYAL TERBARU (Latest Actionable Signals + Macro Status) -->
     <div class="macro-strip">
       <span class="macro-badge" class:danger={data.macro_status.shield_active}>
         MACRO SHIELD ({data.macro_status.as_of}): {data.macro_status.shield_active ? 'ACTIVE -> 100% CASH' : 'CLEAR'}
-        [Score {data.macro_status.stress_score}/4]
+        [{data.macro_status.stress_score}/4]
       </span>
       <span class="macro-chip" class:tripped={data.macro_status.move_high}>^MOVE &gt; 120</span>
       <span class="macro-chip" class:tripped={data.macro_status.shy_weak}>SHY 63d &lt; -1.0%</span>
@@ -314,7 +321,6 @@
       <span class="macro-chip" class:tripped={data.macro_status.tnx_shock}>^TNX 21d &gt; +0.50</span>
     </div>
 
-    <!-- Dual Preset Cards -->
     <div class="preset-grid">
       {#each [
         { item: data.low_dd, accent: 'cyan' },
@@ -326,57 +332,47 @@
               <div class="preset-name">{card.item.label}</div>
               <div class="preset-desc">{card.item.description}</div>
             </div>
-            <span class="signal-pill">{card.item.current_signal}</span>
+            <span class="signal-pill {signalTone(card.item.current_signal)}">
+              {card.item.current_signal}
+            </span>
           </div>
 
-          <div class="kpi-row tabular-nums">
-            <div class="kpi">
-              <span class="k-lbl">CAGR</span>
-              <span class="k-val" class:pos={card.item.cagr_pct >= 0} class:neg={card.item.cagr_pct < 0}>
-                {fmtPct(card.item.cagr_pct)}
-              </span>
+          <div class="alloc-strip tabular-nums">
+            <div class="alloc-item">
+              <span class="alloc-lbl">{card.item.asset_a}</span>
+              <span class="alloc-val">{(card.item.current_w_a * 100).toFixed(1)}%</span>
             </div>
-            <div class="kpi">
-              <span class="k-lbl">Sharpe</span>
-              <span class="k-val">{card.item.sharpe.toFixed(2)}</span>
+            <div class="alloc-item">
+              <span class="alloc-lbl">{card.item.asset_b}</span>
+              <span class="alloc-val">{(card.item.current_w_b * 100).toFixed(1)}%</span>
             </div>
-            <div class="kpi">
-              <span class="k-lbl">MaxDD</span>
-              <span class="k-val neg">{fmtPct(card.item.max_drawdown_pct)}</span>
-            </div>
-            <div class="kpi">
-              <span class="k-lbl">CapUW (&lt;1.0x)</span>
-              <span class="k-val">{card.item.cap_underwater_days}d</span>
-            </div>
-            <div class="kpi">
-              <span class="k-lbl">Final Equity</span>
-              <span class="k-val">{card.item.final_equity.toFixed(2)}x</span>
-            </div>
-            <div class="kpi">
-              <span class="k-lbl">Trades</span>
-              <span class="k-val">{card.item.trades}</span>
+            <div class="alloc-item cash">
+              <span class="alloc-lbl">CASH</span>
+              <span class="alloc-val">{(card.item.current_w_cash * 100).toFixed(1)}%</span>
             </div>
           </div>
 
-          <div class="weights-bar">
-            <span>Target Weights:</span>
-            <strong>{card.item.asset_a} {(card.item.current_w_a * 100).toFixed(1)}%</strong>
-            <strong>{card.item.asset_b} {(card.item.current_w_b * 100).toFixed(1)}%</strong>
-            <strong>CASH {(card.item.current_w_cash * 100).toFixed(1)}%</strong>
+          <div class="kpi-strip tabular-nums">
+            <div><span>CAGR</span><strong class:pos={card.item.cagr_pct >= 0} class:neg={card.item.cagr_pct < 0}>{fmtPct(card.item.cagr_pct)}</strong></div>
+            <div><span>Sharpe</span><strong>{card.item.sharpe.toFixed(2)}</strong></div>
+            <div><span>MaxDD</span><strong class="neg">{fmtPct(card.item.max_drawdown_pct)}</strong></div>
+            <div><span>CapUW</span><strong>{card.item.cap_underwater_days}d</strong></div>
+            <div><span>Equity</span><strong>{card.item.final_equity.toFixed(2)}x</strong></div>
+            <div><span>Trades</span><strong>{card.item.trades}</strong></div>
           </div>
         </div>
       {/each}
     </div>
 
-    <!-- Interactive Lightweight-Charts Equity Curve -->
+    <!-- 2. EQUITY CURVE WITH SIGNAL MARKERS -->
     <div class="chart-box">
       <div class="chart-head">
         <span>
-          Equity Curve: {data.asset_a} + {data.asset_b} + Cash ({data.start_date} &rarr; {data.end_date})
+          Equity Curve &amp; Signal Markers ({data.start_date} &rarr; {data.end_date})
         </span>
         <div class="chart-legend">
-          <span class="lg cyan">&mdash; Low-DD Macro Shield</span>
-          <span class="lg amber">&mdash; High-CAGR Shannon 40/40/20</span>
+          <span class="lg cyan">&mdash; Balanced 30/30</span>
+          <span class="lg amber">&mdash; Growth 40/40</span>
           <button class="scale-btn" on:click={toggleScale}>
             Scale: {logScale ? 'LOG' : 'LINEAR'}
           </button>
@@ -385,85 +381,103 @@
       <div class="lw-chart" bind:this={chartContainer}></div>
     </div>
 
-    <!-- 6-Bad-Start Stress Matrix & Rebalance Events -->
-    <div class="tables-grid">
-      <div class="panel">
-        <div class="panel-title">6-Worst-Start Stress Test (2018&ndash;2026)</div>
-        <div class="table-wrap">
-          <table class="sk-table tabular-nums">
-            <thead>
-              <tr>
-                <th>Start Date</th>
-                <th>Low-DD CAGR</th>
-                <th>Low-DD Sh</th>
-                <th>Low-DD MDD</th>
-                <th>Low-DD UW</th>
-                <th>40/40/20 CAGR</th>
-                <th>40/40/20 Sh</th>
-                <th>40/40/20 MDD</th>
-                <th>40/40/20 UW</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each data.low_dd.bad_start_stress as row, i}
-                {@const hi = data.high_cagr.bad_start_stress[i]}
-                <tr>
-                  <td>{row.start_date}</td>
-                  <td class:pos={row.cagr_pct >= 0} class:neg={row.cagr_pct < 0}>{fmtPct(row.cagr_pct)}</td>
-                  <td>{row.sharpe.toFixed(2)}</td>
-                  <td class="neg">{fmtPct(row.max_drawdown_pct)}</td>
-                  <td>{row.cap_underwater_days}d</td>
-                  {#if hi}
-                    <td class:pos={hi.cagr_pct >= 0} class:neg={hi.cagr_pct < 0}>{fmtPct(hi.cagr_pct)}</td>
-                    <td>{hi.sharpe.toFixed(2)}</td>
-                    <td class="neg">{fmtPct(hi.max_drawdown_pct)}</td>
-                    <td>{hi.cap_underwater_days}d</td>
-                  {/if}
-                </tr>
-              {/each}
-            </tbody>
-          </table>
+    <!-- 3. RIWAYAT SINYAL TERDAHULU (Primary Signal History Table) -->
+    <div class="panel">
+      <div class="panel-head-row">
+        <div class="panel-title">
+          Riwayat Sinyal Terdahulu ({historicalSignals.length} Transisi Terbaru)
+        </div>
+        <div class="filter-pills">
+          <button class="fp-btn" class:active={signalFilter === 'ALL'} on:click={() => (signalFilter = 'ALL')}>ALL</button>
+          <button class="fp-btn" class:active={signalFilter === 'BALANCED'} on:click={() => (signalFilter = 'BALANCED')}>BALANCED 30/30</button>
+          <button class="fp-btn" class:active={signalFilter === 'GROWTH'} on:click={() => (signalFilter = 'GROWTH')}>GROWTH 40/40</button>
         </div>
       </div>
-
-      <div class="panel">
-        <div class="panel-title">Latest Rebalance &amp; Macro-Shield Events</div>
-        <div class="table-wrap">
-          <table class="sk-table tabular-nums">
-            <thead>
+      <div class="table-wrap max-h">
+        <table class="sk-table tabular-nums">
+          <thead>
+            <tr>
+              <th>Tanggal</th>
+              <th>Preset</th>
+              <th>Sinyal / Aksi</th>
+              <th>{data.asset_a}</th>
+              <th>{data.asset_b}</th>
+              <th>CASH</th>
+              <th>Equity</th>
+              <th>Macro</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each historicalSignals as ev}
               <tr>
-                <th>Date</th>
-                <th>Preset</th>
-                <th>Event</th>
-                <th>Equity</th>
-                <th>Macro</th>
+                <td>{ev.date}</td>
+                <td>{ev.label}</td>
+                <td>
+                  <span class="ev-tag {signalTone(ev.event ?? '')}">{ev.event}</span>
+                </td>
+                <td>{(ev.w_a * 100).toFixed(1)}%</td>
+                <td>{(ev.w_b * 100).toFixed(1)}%</td>
+                <td>{(ev.w_cash * 100).toFixed(1)}%</td>
+                <td>{ev.equity.toFixed(2)}x</td>
+                <td>{ev.macro_stress}/4</td>
               </tr>
-            </thead>
-            <tbody>
-              {#each recentEvents as ev}
-                <tr>
-                  <td>{ev.date}</td>
-                  <td>{ev.preset}</td>
-                  <td>{ev.event}</td>
-                  <td>{ev.equity.toFixed(2)}x</td>
-                  <td>{ev.macro_stress}/4</td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
+            {/each}
+          </tbody>
+        </table>
       </div>
     </div>
+
+    <!-- 4. 6-BAD-START STRESS SUMMARY -->
+    <details class="panel">
+      <summary class="panel-title summary-toggle">
+        Uji Stres 6 Tanggal Masuk Terburuk (2018&ndash;2026)
+      </summary>
+      <div class="table-wrap" style="margin-top: 8px;">
+        <table class="sk-table tabular-nums">
+          <thead>
+            <tr>
+              <th>Start Date</th>
+              <th>Bal CAGR</th>
+              <th>Bal Sh</th>
+              <th>Bal MDD</th>
+              <th>Bal UW</th>
+              <th>Grw CAGR</th>
+              <th>Grw Sh</th>
+              <th>Grw MDD</th>
+              <th>Grw UW</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each data.low_dd.bad_start_stress as row, i}
+              {@const hi = data.high_cagr.bad_start_stress[i]}
+              <tr>
+                <td>{row.start_date}</td>
+                <td class:pos={row.cagr_pct >= 0} class:neg={row.cagr_pct < 0}>{fmtPct(row.cagr_pct)}</td>
+                <td>{row.sharpe.toFixed(2)}</td>
+                <td class="neg">{fmtPct(row.max_drawdown_pct)}</td>
+                <td>{row.cap_underwater_days}d</td>
+                {#if hi}
+                  <td class:pos={hi.cagr_pct >= 0} class:neg={hi.cagr_pct < 0}>{fmtPct(hi.cagr_pct)}</td>
+                  <td>{hi.sharpe.toFixed(2)}</td>
+                  <td class="neg">{fmtPct(hi.max_drawdown_pct)}</td>
+                  <td>{hi.cap_underwater_days}d</td>
+                {/if}
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </details>
   {/if}
 
-  <!-- Persistent Pair Registry & Leaderboard -->
+  <!-- 5. PERSISTENT PAIR LEADERBOARD -->
   <div class="panel">
     <div class="panel-head-row">
       <div class="panel-title">
-        Persistent Complementary Pair Leaderboard ({leaderboard?.rows.length ?? 0} Pairs | Run From {runStartDate})
+        Persistent Pair Watchlist ({leaderboard?.rows.length ?? 0} Pairs | Run From {runStartDate})
       </div>
       <div class="add-pair-form">
-        <input type="text" placeholder="Symbol X (e.g. CEG)" bind:value={newAssetB} class="sk-input sm" />
+        <input type="text" placeholder="Symbol X (e.g. LEU)" bind:value={newAssetB} class="sk-input sm" />
         <input type="text" placeholder="Sector" bind:value={newSector} class="sk-input sm" />
         <input type="text" placeholder="Notes" bind:value={newNotes} class="sk-input" />
         <label class="chk-lbl">
@@ -483,17 +497,15 @@
             <tr>
               <th>Pair</th>
               <th>Sector</th>
-              <th>Pre-2018</th>
               <th>Window</th>
-              <th>Low-DD CAGR</th>
-              <th>Low-DD Sh</th>
-              <th>Low-DD MDD</th>
-              <th>Low-DD UW</th>
-              <th>40/40/20 CAGR</th>
-              <th>40/40/20 Sh</th>
-              <th>40/40/20 MDD</th>
-              <th>Signal</th>
-              <th>Action</th>
+              <th>Bal CAGR</th>
+              <th>Bal Sh</th>
+              <th>Bal MDD</th>
+              <th>Grw CAGR</th>
+              <th>Grw Sh</th>
+              <th>Grw MDD</th>
+              <th>Sinyal Terbaru</th>
+              <th></th>
             </tr>
           </thead>
           <tbody>
@@ -505,16 +517,14 @@
               >
                 <td><strong>{r.asset_a} + {r.asset_b}</strong></td>
                 <td>{r.sector_b}</td>
-                <td>{r.pre_2018 ? 'YES' : 'NO'}</td>
                 <td>{r.start_date}</td>
                 <td class:pos={r.low_dd_cagr_pct >= 0} class:neg={r.low_dd_cagr_pct < 0}>{fmtPct(r.low_dd_cagr_pct)}</td>
                 <td>{r.low_dd_sharpe.toFixed(2)}</td>
                 <td class="neg">{fmtPct(r.low_dd_max_dd_pct)}</td>
-                <td>{r.low_dd_cap_uw_days}d</td>
                 <td class:pos={r.high_cagr_pct >= 0} class:neg={r.high_cagr_pct < 0}>{fmtPct(r.high_cagr_pct)}</td>
                 <td>{r.high_sharpe.toFixed(2)}</td>
                 <td class="neg">{fmtPct(r.high_max_dd_pct)}</td>
-                <td>{r.low_dd_signal}</td>
+                <td><span class="ev-tag {signalTone(r.low_dd_signal)}">{r.low_dd_signal}</span></td>
                 <td>
                   <button
                     class="del-btn"
@@ -613,7 +623,7 @@
     color: #fcd34d;
     background: rgba(245, 158, 11, 0.12);
   }
-  .preset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+  .preset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; }
   .preset-card {
     background: #0f172a;
     border: 1px solid #1e293b;
@@ -621,27 +631,45 @@
     padding: 14px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 10px;
   }
   .preset-card.cyan { border-top: 3px solid #22d3ee; }
   .preset-card.amber { border-top: 3px solid #f59e0b; }
   .preset-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
   .preset-name { font-size: 14px; font-weight: 700; color: #f8fafc; }
   .preset-desc { font-size: 11px; color: #94a3b8; margin-top: 2px; }
-  .signal-pill {
+  .signal-pill, .ev-tag {
     font-size: 10px;
     font-weight: 700;
     padding: 3px 8px;
     border-radius: 4px;
-    background: #1e293b;
-    color: #e2e8f0;
     white-space: nowrap;
   }
-  .kpi-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  .kpi { background: #020617; border: 1px solid #1e293b; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; }
-  .k-lbl { font-size: 10px; color: #64748b; text-transform: uppercase; }
-  .k-val { font-size: 14px; font-weight: 700; margin-top: 2px; }
-  .weights-bar { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: #cbd5e1; border-top: 1px solid #1e293b; padding-top: 8px; }
+  .signal-pill.active, .ev-tag.active { background: rgba(16, 185, 129, 0.18); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4); }
+  .signal-pill.partial, .ev-tag.partial { background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); }
+  .signal-pill.cash, .ev-tag.cash { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
+  .alloc-strip { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .alloc-item {
+    background: #020617;
+    border: 1px solid #1e293b;
+    border-radius: 6px;
+    padding: 8px 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .alloc-lbl { font-size: 11px; color: #94a3b8; font-weight: 600; }
+  .alloc-val { font-size: 15px; font-weight: 700; color: #f8fafc; }
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 6px;
+    border-top: 1px solid #1e293b;
+    padding-top: 8px;
+    font-size: 11px;
+  }
+  .kpi-strip > div { display: flex; flex-direction: column; gap: 2px; }
+  .kpi-strip span { font-size: 10px; color: #64748b; text-transform: uppercase; }
   .chart-box, .panel {
     background: #0f172a;
     border: 1px solid #1e293b;
@@ -653,18 +681,32 @@
   .lg.cyan { color: #22d3ee; }
   .lg.amber { color: #f59e0b; }
   .scale-btn { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; border-radius: 4px; padding: 2px 8px; font-size: 11px; cursor: pointer; }
-  .lw-chart { width: 100%; height: 290px; }
-  .tables-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; }
-  .panel-title { font-size: 13px; font-weight: 700; margin-bottom: 8px; color: #f8fafc; }
+  .lw-chart { width: 100%; height: 280px; }
+  .panel-title { font-size: 13px; font-weight: 700; color: #f8fafc; }
+  .summary-toggle { cursor: pointer; }
   .panel-head-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .filter-pills { display: flex; gap: 6px; }
+  .fp-btn {
+    background: #020617;
+    border: 1px solid #334155;
+    color: #94a3b8;
+    border-radius: 5px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .fp-btn.active { background: #0284c7; border-color: #0284c7; color: #fff; }
   .add-pair-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .chk-lbl { display: flex; align-items: center; gap: 4px; font-size: 11px; color: #cbd5e1; }
   .table-wrap { overflow-x: auto; }
+  .table-wrap.max-h { max-height: 300px; overflow-y: auto; }
   .sk-table { width: 100%; border-collapse: collapse; font-size: 11px; }
   .sk-table th, .sk-table td { padding: 6px 8px; border-bottom: 1px solid #1e293b; text-align: right; white-space: nowrap; }
   .sk-table th:first-child, .sk-table td:first-child,
-  .sk-table th:nth-child(2), .sk-table td:nth-child(2) { text-align: left; }
-  .sk-table th { color: #94a3b8; font-weight: 600; }
+  .sk-table th:nth-child(2), .sk-table td:nth-child(2),
+  .sk-table th:nth-child(3), .sk-table td:nth-child(3) { text-align: left; }
+  .sk-table th { color: #94a3b8; font-weight: 600; position: sticky; top: 0; background: #0f172a; }
   .clickable-row { cursor: pointer; }
   .clickable-row:hover { background: rgba(56, 189, 248, 0.08); }
   .selected-row { background: rgba(34, 211, 238, 0.14); }

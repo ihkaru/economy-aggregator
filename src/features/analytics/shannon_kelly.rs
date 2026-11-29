@@ -220,12 +220,15 @@ pub fn compute_causal_macro(
         .collect()
 }
 
-fn simulate_low_dd_window(
+fn simulate_dynamic_window(
     dates: &[NaiveDate],
     pa: &[f64],
     pb: &[f64],
     macro_pts: &[MacroPoint],
     start_date: NaiveDate,
+    w_dual: f64,
+    w_single: f64,
+    band: f64,
     collect_series: bool,
 ) -> Option<(BadStartStressRow, Vec<ShannonKellyPoint>, f64, f64, f64, String, u8)> {
     let n = dates.len();
@@ -234,8 +237,6 @@ fn simulate_low_dd_window(
     }
 
     let sma_len = 50usize;
-    let w_target = 0.20f64;
-    let band = 0.12f64;
     let max_stress = 2u8;
 
     let mut ra = vec![0.0; n];
@@ -290,8 +291,12 @@ fn simulate_low_dd_window(
             }
         }
 
-        let twa = if in_a { w_target } else { 0.0 };
-        let twb = if in_b { w_target } else { 0.0 };
+        let (twa, twb) = match (in_a, in_b) {
+            (true, true) => (w_dual, w_dual),
+            (true, false) => (w_single, 0.0),
+            (false, true) => (0.0, w_single),
+            (false, false) => (0.0, 0.0),
+        };
 
         let state_chg = ((twa > 0.0) != (wa > 0.0)) || ((twb > 0.0) != (wb > 0.0));
         let band_chg = (twa - wa).abs() >= band || (twb - wb).abs() >= band;
@@ -308,6 +313,8 @@ fn simulate_low_dd_window(
                     } else {
                         "TREND EXIT -> CASH".to_string()
                     }
+                } else if wa == 0.0 && wb == 0.0 {
+                    format!("ENTER {:.0}%/{:.0}%", twa * 100.0, twb * 100.0)
                 } else {
                     format!("REBAL {:.0}%/{:.0}%", twa * 100.0, twb * 100.0)
                 });
@@ -343,12 +350,25 @@ fn simulate_low_dd_window(
 
         last_signal = if stress >= max_stress {
             "MACRO SHIELD (100% CASH)".to_string()
-        } else if wa > 0.0 && wb > 0.0 {
-            "DUAL ACTIVE (20/20/60)".to_string()
-        } else if wa > 0.0 {
-            "ONLY A ACTIVE (20/0/80)".to_string()
-        } else if wb > 0.0 {
-            "ONLY B ACTIVE (0/20/80)".to_string()
+        } else if in_a && in_b {
+            format!(
+                "DUAL ACTIVE ({:.0}/{:.0}/{:.0})",
+                w_dual * 100.0,
+                w_dual * 100.0,
+                (1.0 - 2.0 * w_dual) * 100.0
+            )
+        } else if in_a {
+            format!(
+                "SINGLE A ACTIVE ({:.0}/0/{:.0})",
+                w_single * 100.0,
+                (1.0 - w_single) * 100.0
+            )
+        } else if in_b {
+            format!(
+                "SINGLE B ACTIVE (0/{:.0}/{:.0})",
+                w_single * 100.0,
+                (1.0 - w_single) * 100.0
+            )
         } else {
             "TREND FLAT (100% CASH)".to_string()
         };
@@ -375,119 +395,6 @@ fn simulate_low_dd_window(
         wb,
         (1.0 - wa - wb).max(0.0),
         last_signal,
-        last_stress,
-    ))
-}
-
-fn simulate_high_cagr_window(
-    dates: &[NaiveDate],
-    pa: &[f64],
-    pb: &[f64],
-    macro_pts: &[MacroPoint],
-    start_date: NaiveDate,
-    collect_series: bool,
-) -> Option<(BadStartStressRow, Vec<ShannonKellyPoint>, f64, f64, f64, String, u8)> {
-    let n = dates.len();
-    if n < 110 {
-        return None;
-    }
-
-    let twa = 0.40f64;
-    let twb = 0.40f64;
-    let band = 0.05f64;
-
-    let mut ra = vec![0.0; n];
-    let mut rb = vec![0.0; n];
-    for i in 1..n {
-        ra[i] = pa[i] / pa[i - 1] - 1.0;
-        rb[i] = pb[i] / pb[i - 1] - 1.0;
-    }
-
-    let mut wa = 0.0f64;
-    let mut wb = 0.0f64;
-    let mut eq = 1.0f64;
-    let mut peak = 1.0f64;
-    let mut mdd = 0.0f64;
-    let mut cur_uw = 0usize;
-    let mut max_uw = 0usize;
-    let mut trades = 0usize;
-    let mut rets = Vec::new();
-    let mut series = Vec::new();
-    let mut first_used: Option<NaiveDate> = None;
-    let mut last_stress = 0u8;
-
-    for t in 105..n {
-        if dates[t] < start_date {
-            continue;
-        }
-        if first_used.is_none() {
-            first_used = Some(dates[t]);
-        }
-        last_stress = macro_pts[t].score;
-
-        let mut ev: Option<String> = None;
-        if (twa - wa).abs() >= band || (twb - wb).abs() >= band {
-            let turn = (twa - wa).abs() + (twb - wb).abs();
-            if turn > 1e-6 {
-                eq *= (1.0 - turn * FEE_RATE).max(0.0);
-                trades += 1;
-                ev = Some(if wa == 0.0 && wb == 0.0 {
-                    "INIT 40/40/20".to_string()
-                } else {
-                    "SHANNON REBAL".to_string()
-                });
-            }
-            wa = twa;
-            wb = twb;
-        }
-
-        let pr = wa * ra[t] + wb * rb[t];
-        eq *= 1.0 + pr;
-        rets.push(pr);
-        if eq > peak {
-            peak = eq;
-        }
-        let dd = eq / peak - 1.0;
-        if dd < mdd {
-            mdd = dd;
-        }
-        if eq < 1.0 {
-            cur_uw += 1;
-            if cur_uw > max_uw {
-                max_uw = cur_uw;
-            }
-        } else {
-            cur_uw = 0;
-        }
-
-        let den = 1.0 + pr;
-        if den > 1e-9 {
-            wa = wa * (1.0 + ra[t]) / den;
-            wb = wb * (1.0 + rb[t]) / den;
-        }
-
-        if collect_series {
-            series.push(ShannonKellyPoint {
-                date: dates[t].format("%Y-%m-%d").to_string(),
-                equity: eq,
-                drawdown_pct: dd * 100.0,
-                w_a: wa,
-                w_b: wb,
-                w_cash: (1.0 - wa - wb).max(0.0),
-                macro_stress: macro_pts[t].score,
-                event: ev,
-            });
-        }
-    }
-
-    let stats = compute_stats(first_used?, &rets, eq, mdd, max_uw, trades)?;
-    Some((
-        stats,
-        series,
-        wa,
-        wb,
-        (1.0 - wa - wb).max(0.0),
-        "SHANNON 40/40/20 (5% BAND)".to_string(),
         last_stress,
     ))
 }
@@ -574,20 +481,23 @@ pub fn evaluate_shannon_kelly(
     let macro_pts = compute_causal_macro(&dates, move_s, shy_s, hyg_s, lqd_s, tnx_s);
 
     let (low_row, low_series, lwa, lwb, lwc, lsig, lstress) =
-        simulate_low_dd_window(&dates, &pa, &pb, &macro_pts, run_start, true)
-            .ok_or_else(|| "Low-DD simulation window too short".to_string())?;
+        simulate_dynamic_window(&dates, &pa, &pb, &macro_pts, run_start, 0.30, 0.35, 0.10, true)
+            .ok_or_else(|| "Community Balanced simulation window too short".to_string())?;
     let (hi_row, hi_series, hwa, hwb, hwc, hsig, hstress) =
-        simulate_high_cagr_window(&dates, &pa, &pb, &macro_pts, run_start, true)
-            .ok_or_else(|| "High-CAGR simulation window too short".to_string())?;
+        simulate_dynamic_window(&dates, &pa, &pb, &macro_pts, run_start, 0.40, 0.45, 0.10, true)
+            .ok_or_else(|| "Community Growth simulation window too short".to_string())?;
 
     let mut low_stress = Vec::new();
     let mut hi_stress = Vec::new();
     for sd_str in BAD_START_DATES {
         if let Ok(sd) = NaiveDate::parse_from_str(sd_str, "%Y-%m-%d") {
-            if let Some((r, ..)) = simulate_low_dd_window(&dates, &pa, &pb, &macro_pts, sd, false) {
+            if let Some((r, ..)) =
+                simulate_dynamic_window(&dates, &pa, &pb, &macro_pts, sd, 0.30, 0.35, 0.10, false)
+            {
                 low_stress.push(r);
             }
-            if let Some((r, ..)) = simulate_high_cagr_window(&dates, &pa, &pb, &macro_pts, sd, false)
+            if let Some((r, ..)) =
+                simulate_dynamic_window(&dates, &pa, &pb, &macro_pts, sd, 0.40, 0.45, 0.10, false)
             {
                 hi_stress.push(r);
             }
@@ -616,9 +526,9 @@ pub fn evaluate_shannon_kelly(
         run_start_date: run_start.format("%Y-%m-%d").to_string(),
         fee_rate_pct: FEE_RATE * 100.0,
         low_dd: ShannonKellyPresetResult {
-            preset_id: "low_dd_macro_shield".to_string(),
-            label: "Low-DD Macro Shield (20/20/60)".to_string(),
-            description: "SMA50 +2%/-3% hysteresis, 20% target/asset, 12% band, >=2/4 macro shield -> 100% Cash".to_string(),
+            preset_id: "community_balanced_30_35".to_string(),
+            label: "Community Balanced (30/30 | Single 35%)".to_string(),
+            description: "SMA50 +2%/-3% hysteresis, 30/30 dual (35% single-winner), 10% band, >=2/4 macro shield -> Cash".to_string(),
             asset_a: asset_a.to_string(),
             asset_b: asset_b.to_string(),
             start_date: start_str.clone(),
@@ -638,9 +548,9 @@ pub fn evaluate_shannon_kelly(
             bad_start_stress: low_stress,
         },
         high_cagr: ShannonKellyPresetResult {
-            preset_id: "high_cagr_shannon_40_40_20".to_string(),
-            label: "High-CAGR Shannon (40/40/20)".to_string(),
-            description: "Discrete Shannon's Demon 40% TSM / 40% Asset X / 20% Cash with 5% drift rebalance band".to_string(),
+            preset_id: "community_growth_40_45".to_string(),
+            label: "Community Growth (40/40 | Single 45%)".to_string(),
+            description: "SMA50 +2%/-3% hysteresis, 40/40 dual (45% single-winner), 10% band, >=2/4 macro shield -> Cash".to_string(),
             asset_a: asset_a.to_string(),
             asset_b: asset_b.to_string(),
             start_date: start_str,

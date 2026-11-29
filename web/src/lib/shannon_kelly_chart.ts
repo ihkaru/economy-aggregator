@@ -49,13 +49,13 @@ export function createShannonKellyChart(container: HTMLElement): ShannonKellyCha
   const highSeries: ISeriesApi<'Line'> = chart.addSeries(LineSeries, {
     color: '#f59e0b',
     lineWidth: 2,
-    title: '40/40/20',
+    title: 'Growth 40/40',
   });
 
   const lowSeries: ISeriesApi<'Line'> = chart.addSeries(LineSeries, {
     color: '#22d3ee',
     lineWidth: 2,
-    title: 'Low-DD Shield',
+    title: 'Balanced 30/30',
   });
 
   lowSeries.createPriceLine({
@@ -103,13 +103,13 @@ export function createShannonKellyChart(container: HTMLElement): ShannonKellyCha
             shape: 'circle',
             text: 'EXIT',
           });
-        } else if (p.event.includes('REBAL')) {
+        } else if (p.event.includes('ENTER') || p.event.includes('REBAL')) {
           markers.push({
             time: p.date as Time,
             position: 'belowBar',
             color: '#22d3ee',
             shape: 'arrowUp',
-            text: 'IN',
+            text: p.event.includes('ENTER') ? 'ENTER' : 'REBAL',
           });
         }
       }
