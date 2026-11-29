@@ -24,14 +24,35 @@
     type SupplyChainLeaderboardResponse,
   } from '../../lib/supply_chain_api';
 
+  const PREF_KEY = 'ea_supply_chain_prefs_v1';
   let graph: SupplyChainGraph | null = null;
   let leaderboard: SupplyChainLeaderboardResponse | null = null;
   let analysis: SupplyChainAnalysisResponse | null = null;
-  let selectedTarget = 'ADI';
+  let selectedTarget = 'AAPL';
   let horizon = 21;
   let range = '1y';
   let loading = false;
   let errorMsg: string | null = null;
+
+  function savePrefs() {
+    try {
+      localStorage.setItem(PREF_KEY, JSON.stringify({ target: selectedTarget, horizon, range }));
+    } catch {}
+  }
+
+  function loadPrefs() {
+    try {
+      const raw = localStorage.getItem(PREF_KEY);
+      if (!raw) return false;
+      const p = JSON.parse(raw);
+      if (p?.target) selectedTarget = String(p.target);
+      if (p?.horizon === 5 || p?.horizon === 21) horizon = p.horizon;
+      if (typeof p?.range === 'string') range = p.range;
+      return Boolean(p?.target);
+    } catch {
+      return false;
+    }
+  }
 
   let newSupplier = '';
   let newRel = 'supplier';
@@ -67,6 +88,7 @@
 
   async function loadAnalysis(target = selectedTarget) {
     selectedTarget = target;
+    savePrefs();
     loading = true;
     errorMsg = null;
     try {
@@ -147,6 +169,7 @@
   }
 
   onMount(async () => {
+    const hasSavedTarget = loadPrefs();
     try {
       const [g, lb] = await Promise.all([
         fetchSupplyChainGraph(),
@@ -154,8 +177,10 @@
       ]);
       graph = g;
       leaderboard = lb;
-      if (lb.top5_by_sortino.length > 0) selectedTarget = lb.top5_by_sortino[0];
-      else if (g.top5_recommended.length > 0) selectedTarget = g.top5_recommended[0];
+      if (!hasSavedTarget) {
+        if (lb.top5_by_sortino.length > 0) selectedTarget = lb.top5_by_sortino[0];
+        else if (g.top5_recommended.length > 0) selectedTarget = g.top5_recommended[0];
+      }
     } catch (e: any) {
       errorMsg = e?.message || 'Failed to load supply chain graph';
     }
@@ -214,16 +239,37 @@
         <div class="decision-top">
           <span class="price-now">{analysis.target} ${analysis.latest_price.toFixed(2)}</span>
           <span class="tag">POS: {analysis.current_position > 0.5 ? '1.0x LONG' : '0.0x FLAT'} (NO PYRAMIDING)</span>
-          <span class="tag">SORTINO: {analysis.strategy_sortino.toFixed(2)} (B&amp;H {analysis.buy_hold_sortino.toFixed(2)})</span>
-          <span class="tag">MAX DD: {analysis.strategy_max_dd_pct.toFixed(1)}% (B&amp;H {analysis.buy_hold_max_dd_pct.toFixed(1)}%)</span>
-          <span class="tag">TRADES: {analysis.total_trades}</span>
-          <span class="tag">OOS R² {analysis.oos_r2_pct.toFixed(2)}%</span>
+          <span class="tag">FEE: {analysis.fee_buy_pct.toFixed(1)}% BUY + {analysis.fee_sell_pct.toFixed(1)}% SELL ({analysis.round_trip_breakeven_pct.toFixed(1)}% BE)</span>
+          <span class="tag">RUN: {analysis.backtest_start_date} .. {analysis.as_of}</span>
         </div>
         <div class="decision-reason">{analysis.signal_reason}</div>
       </div>
       <div class="forecast-box">
         <div class="fc-label">{analysis.horizon_days}D SUPPLY-CHAIN TARGET</div>
         <div class="fc-val">${analysis.forecast_price.toFixed(2)} ({analysis.forecast_ret_pct >= 0 ? '+' : ''}{analysis.forecast_ret_pct.toFixed(2)}%)</div>
+      </div>
+    </div>
+
+    <div class="kpi-strip">
+      <div class="kpi-card">
+        <div class="kpi-lbl">NET PNL (AFTER 0.8% RT FEE)</div>
+        <div class="kpi-val {analysis.strategy_pnl_pct >= 0 ? 'st-ok' : 'st-bad'}">{analysis.strategy_pnl_pct >= 0 ? '+' : ''}{analysis.strategy_pnl_pct.toFixed(1)}%</div>
+        <div class="kpi-sub">B&amp;H: {analysis.buy_hold_pnl_pct >= 0 ? '+' : ''}{analysis.buy_hold_pnl_pct.toFixed(1)}% · {analysis.total_trades} trades</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-lbl">SORTINO RATIO (OOS)</div>
+        <div class="kpi-val">{analysis.strategy_sortino.toFixed(2)}</div>
+        <div class="kpi-sub">B&amp;H Sortino: {analysis.buy_hold_sortino.toFixed(2)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-lbl">SHARPE RATIO (OOS)</div>
+        <div class="kpi-val">{analysis.strategy_sharpe.toFixed(2)}</div>
+        <div class="kpi-sub">B&amp;H Sharpe: {analysis.buy_hold_sharpe.toFixed(2)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-lbl">MAX DRAWDOWN</div>
+        <div class="kpi-val st-bad">{analysis.strategy_max_dd_pct.toFixed(1)}%</div>
+        <div class="kpi-sub">B&amp;H MaxDD: {analysis.buy_hold_max_dd_pct.toFixed(1)}% · Run from {analysis.backtest_start_date}</div>
       </div>
     </div>
 
@@ -292,10 +338,10 @@
 
       {#if leaderboard}
         <div class="panel-card">
-          <div class="p-title">TOP TECH RANKED BY SORTINO RATIO (NO PYRAMIDING, {leaderboard.horizon_days}D)</div>
+          <div class="p-title">TOP TECH RANKED BY SORTINO (NO PYRAMIDING, FEE {leaderboard.fee_buy_pct.toFixed(1)}%+{leaderboard.fee_sell_pct.toFixed(1)}%, {leaderboard.horizon_days}D)</div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>#</th><th>Target</th><th>Signal</th><th>Sortino</th><th>B&amp;H Sortino</th><th>MaxDD</th><th>Last Signal</th></tr></thead>
+              <thead><tr><th>#</th><th>Target</th><th>Signal</th><th>Sortino</th><th>Sharpe</th><th>MaxDD</th><th>Net PnL</th><th>B&amp;H PnL</th><th>Run From</th><th>Last Signal</th></tr></thead>
               <tbody>
                 {#each leaderboard.rows as r, idx}
                   <tr class="click-row" class:sel-row={r.target === selectedTarget} on:click={() => loadAnalysis(r.target)}>
@@ -303,8 +349,11 @@
                     <td><b>{r.target}</b></td>
                     <td class={r.signal === 'BUY' ? 'st-ok' : r.signal === 'SELL' ? 'st-bad' : 'st-warn'}>{r.signal}</td>
                     <td><b>{r.strategy_sortino.toFixed(2)}</b></td>
-                    <td>{r.buy_hold_sortino.toFixed(2)}</td>
+                    <td>{r.strategy_sharpe.toFixed(2)}</td>
                     <td>{r.strategy_max_dd_pct.toFixed(1)}%</td>
+                    <td class={r.strategy_pnl_pct >= 0 ? 'st-ok' : 'st-bad'}>{r.strategy_pnl_pct >= 0 ? '+' : ''}{r.strategy_pnl_pct.toFixed(1)}%</td>
+                    <td>{r.buy_hold_pnl_pct >= 0 ? '+' : ''}{r.buy_hold_pnl_pct.toFixed(1)}%</td>
+                    <td>{r.backtest_start_date}</td>
                     <td>{r.last_event_date} ({r.last_event_action})</td>
                   </tr>
                 {/each}
@@ -320,51 +369,28 @@
 <style>
   .sc-shell { padding: 14px 18px; color: #e2e8f0; display: flex; flex-direction: column; gap: 12px; height: 100%; overflow-y: auto; background: #060911; }
   .sc-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
-  .eyebrow { font-size: 10px; letter-spacing: 0.08em; color: #38bdf8; font-weight: 700; }
-  .title { margin: 2px 0 0; font-size: 16px; font-weight: 700; color: #f8fafc; }
-  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .eyebrow { font-size: 10px; letter-spacing: 0.08em; color: #38bdf8; font-weight: 700; } .title { margin: 2px 0 0; font-size: 16px; font-weight: 700; color: #f8fafc; }
+  .controls, .decision-top, .edge-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .btn-group { display: flex; gap: 4px; background: #0f172a; padding: 3px; border-radius: 6px; border: 1px solid #1e293b; }
   .ctrl-btn { background: transparent; color: #94a3b8; border: none; padding: 4px 8px; font-size: 11px; font-weight: 600; border-radius: 4px; cursor: pointer; }
-  .ctrl-btn.active, .ctrl-btn:hover { background: #1e293b; color: #f8fafc; }
-  .top-btn.active { background: #0ea5e9; color: #082f49; }
-  .target-select { background: #0f172a; color: #f8fafc; border: 1px solid #1e293b; padding: 5px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; }
+  .ctrl-btn.active, .ctrl-btn:hover { background: #1e293b; color: #f8fafc; } .top-btn.active { background: #0ea5e9; color: #082f49; }
+  .target-select, .inp { background: #0f172a; color: #f8fafc; border: 1px solid #1e293b; padding: 4px 8px; border-radius: 5px; font-size: 11px; font-weight: 600; } .inp { flex: 1; min-width: 90px; font-weight: 400; }
   .loading-bar { height: 2px; background: linear-gradient(90deg, transparent, #38bdf8, transparent); }
   .err-box { background: rgba(244,63,94,0.14); border: 1px solid rgba(244,63,94,0.4); padding: 8px 12px; border-radius: 6px; color: #fda4af; font-size: 12px; }
   .decision-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 12px 16px; border-radius: 8px; border: 1px solid #1e293b; background: #0b1220; }
-  .sig-buy { border-color: rgba(16,185,129,0.5); background: rgba(16,185,129,0.08); }
-  .sig-hold { border-color: rgba(245,158,11,0.5); background: rgba(245,158,11,0.08); }
-  .sig-sell { border-color: rgba(244,63,94,0.5); background: rgba(244,63,94,0.08); }
+  .sig-buy { border-color: rgba(16,185,129,0.5); background: rgba(16,185,129,0.08); } .sig-hold { border-color: rgba(245,158,11,0.5); background: rgba(245,158,11,0.08); } .sig-sell { border-color: rgba(244,63,94,0.5); background: rgba(244,63,94,0.08); }
   .signal-pill { font-size: 18px; font-weight: 800; padding: 7px 14px; border-radius: 6px; min-width: 82px; text-align: center; }
-  .sig-buy .signal-pill { background: #10b981; color: #022c22; }
-  .sig-hold .signal-pill { background: #f59e0b; color: #271502; }
-  .sig-sell .signal-pill { background: #f43f5e; color: #fff1f2; }
-  .decision-main { flex: 1; min-width: 240px; }
-  .decision-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; font-weight: 700; }
-  .price-now { font-size: 15px; color: #f8fafc; }
-  .tag { background: #1e293b; color: #cbd5e1; padding: 2px 7px; border-radius: 4px; font-size: 10px; }
-  .decision-reason { margin-top: 4px; font-size: 12px; color: #cbd5e1; }
-  .forecast-box { text-align: right; }
-  .fc-label { font-size: 10px; color: #94a3b8; font-weight: 700; }
-  .fc-val { font-size: 15px; font-weight: 700; color: #f8fafc; }
-  .chart-card { background: #090d16; border: 1px solid #1e293b; border-radius: 8px; padding: 8px; }
-  .chart-canvas { width: 100%; height: 290px; }
+  .sig-buy .signal-pill { background: #10b981; color: #022c22; } .sig-hold .signal-pill { background: #f59e0b; color: #271502; } .sig-sell .signal-pill { background: #f43f5e; color: #fff1f2; }
+  .decision-main { flex: 1; min-width: 240px; } .decision-top { font-size: 12px; font-weight: 700; } .price-now { font-size: 15px; color: #f8fafc; } .tag { background: #1e293b; color: #cbd5e1; padding: 2px 7px; border-radius: 4px; font-size: 10px; }
+  .decision-reason { margin-top: 4px; font-size: 12px; color: #cbd5e1; } .forecast-box { text-align: right; } .fc-label { font-size: 10px; color: #94a3b8; font-weight: 700; } .fc-val { font-size: 15px; font-weight: 700; color: #f8fafc; }
+  .chart-card { background: #090d16; border: 1px solid #1e293b; border-radius: 8px; padding: 8px; } .chart-canvas { width: 100%; height: 290px; }
   .bottom-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
-  .panel-card { background: #0b1220; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 12px; font-size: 11px; display: flex; flex-direction: column; gap: 8px; }
-  .p-title { font-size: 10px; font-weight: 700; color: #38bdf8; letter-spacing: 0.06em; }
-  .edge-form { display: flex; flex-wrap: wrap; gap: 6px; }
-  .inp { background: #0f172a; border: 1px solid #1e293b; color: #f8fafc; padding: 4px 8px; border-radius: 4px; font-size: 11px; flex: 1; min-width: 90px; }
+  .panel-card, .kpi-card { background: #0b1220; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 12px; font-size: 11px; display: flex; flex-direction: column; gap: 6px; }
+  .p-title, .kpi-lbl { font-size: 10px; font-weight: 700; color: #38bdf8; letter-spacing: 0.06em; } .kpi-lbl { color: #94a3b8; }
   .add-btn { background: #0ea5e9; color: #082f49; border: none; padding: 4px 10px; border-radius: 4px; font-weight: 700; cursor: pointer; font-size: 11px; }
-  .edge-list { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow-y: auto; }
-  .edge-row { display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 5px 8px; border-radius: 4px; }
-  .del-btn { background: transparent; border: none; color: #fb7185; font-size: 14px; cursor: pointer; }
-  .table-wrap { overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; font-size: 11px; }
-  th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid #1e293b; }
-  th { color: #94a3b8; font-size: 10px; }
-  .st-ok { color: #34d399; font-weight: 700; }
-  .st-bad { color: #fb7185; font-weight: 700; }
-  .st-warn { color: #fbbf24; }
-  .click-row { cursor: pointer; }
-  .click-row:hover { background: #1e293b; }
-  .sel-row { background: rgba(56, 189, 248, 0.14); }
+  .edge-list { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow-y: auto; } .edge-row { display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 5px 8px; border-radius: 4px; } .del-btn { background: transparent; border: none; color: #fb7185; font-size: 14px; cursor: pointer; }
+  .table-wrap { overflow-x: auto; } table { width: 100%; border-collapse: collapse; font-size: 11px; } th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid #1e293b; } th { color: #94a3b8; font-size: 10px; }
+  .st-ok { color: #34d399; font-weight: 700; } .st-bad { color: #fb7185; font-weight: 700; } .st-warn { color: #fbbf24; }
+  .click-row { cursor: pointer; } .click-row:hover { background: #1e293b; } .sel-row { background: rgba(56, 189, 248, 0.14); }
+  .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; } .kpi-val { font-size: 18px; font-weight: 800; color: #f8fafc; } .kpi-sub { font-size: 11px; color: #94a3b8; }
 </style>

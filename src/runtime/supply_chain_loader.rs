@@ -14,13 +14,20 @@ use crate::features::storage::LakeReader;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupplyChainLeaderboardRow {
     pub target: String,
+    pub backtest_start_date: String,
+    pub as_of: String,
     pub latest_price: f64,
     pub signal: TradeSignal,
     pub current_position: f64,
     pub forecast_ret_pct: f64,
     pub strategy_sortino: f64,
     pub buy_hold_sortino: f64,
+    pub strategy_sharpe: f64,
+    pub buy_hold_sharpe: f64,
+    pub strategy_pnl_pct: f64,
+    pub buy_hold_pnl_pct: f64,
     pub strategy_max_dd_pct: f64,
+    pub buy_hold_max_dd_pct: f64,
     pub oos_r2_pct: f64,
     pub total_trades: usize,
     pub last_event_date: String,
@@ -30,6 +37,9 @@ pub struct SupplyChainLeaderboardRow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupplyChainLeaderboardResponse {
     pub horizon_days: usize,
+    pub fee_buy_pct: f64,
+    pub fee_sell_pct: f64,
+    pub round_trip_breakeven_pct: f64,
     pub no_pyramiding_enforced: bool,
     pub top5_by_sortino: Vec<String>,
     pub rows: Vec<SupplyChainLeaderboardRow>,
@@ -56,13 +66,20 @@ pub fn build_supply_chain_leaderboard(
                 .unwrap_or_else(|| (res.as_of.clone(), "NONE".to_string()));
             rows.push(SupplyChainLeaderboardRow {
                 target: res.target,
+                backtest_start_date: res.backtest_start_date,
+                as_of: res.as_of,
                 latest_price: res.latest_price,
                 signal: res.signal,
                 current_position: res.current_position,
                 forecast_ret_pct: res.forecast_ret_pct,
                 strategy_sortino: res.strategy_sortino,
                 buy_hold_sortino: res.buy_hold_sortino,
+                strategy_sharpe: res.strategy_sharpe,
+                buy_hold_sharpe: res.buy_hold_sharpe,
+                strategy_pnl_pct: res.strategy_pnl_pct,
+                buy_hold_pnl_pct: res.buy_hold_pnl_pct,
                 strategy_max_dd_pct: res.strategy_max_dd_pct,
+                buy_hold_max_dd_pct: res.buy_hold_max_dd_pct,
                 oos_r2_pct: res.oos_r2_pct,
                 total_trades: res.total_trades,
                 last_event_date: last_date,
@@ -78,6 +95,9 @@ pub fn build_supply_chain_leaderboard(
     let top5_by_sortino = rows.iter().take(5).map(|r| r.target.clone()).collect();
     SupplyChainLeaderboardResponse {
         horizon_days,
+        fee_buy_pct: 0.4,
+        fee_sell_pct: 0.4,
+        round_trip_breakeven_pct: 0.8,
         no_pyramiding_enforced: true,
         top5_by_sortino,
         rows,

@@ -45,12 +45,16 @@ export interface RecentSignalEvent {
 
 export interface SupplyChainAnalysisResponse {
   target: string;
+  backtest_start_date: string;
   as_of: string;
   horizon_days: number;
   latest_price: number;
   signal: TradeSignal;
   current_position: number;
   no_pyramiding_enforced: boolean;
+  fee_buy_pct: number;
+  fee_sell_pct: number;
+  round_trip_breakeven_pct: number;
   signal_reason: string;
   forecast_ret_pct: number;
   forecast_price: number;
@@ -59,6 +63,10 @@ export interface SupplyChainAnalysisResponse {
   baseline_up_rate_pct: number;
   strategy_sortino: number;
   buy_hold_sortino: number;
+  strategy_sharpe: number;
+  buy_hold_sharpe: number;
+  strategy_pnl_pct: number;
+  buy_hold_pnl_pct: number;
   strategy_max_dd_pct: number;
   buy_hold_max_dd_pct: number;
   total_trades: number;
@@ -70,13 +78,20 @@ export interface SupplyChainAnalysisResponse {
 
 export interface SupplyChainLeaderboardRow {
   target: string;
+  backtest_start_date: string;
+  as_of: string;
   latest_price: number;
   signal: TradeSignal;
   current_position: number;
   forecast_ret_pct: number;
   strategy_sortino: number;
   buy_hold_sortino: number;
+  strategy_sharpe: number;
+  buy_hold_sharpe: number;
+  strategy_pnl_pct: number;
+  buy_hold_pnl_pct: number;
   strategy_max_dd_pct: number;
+  buy_hold_max_dd_pct: number;
   oos_r2_pct: number;
   total_trades: number;
   last_event_date: string;
@@ -85,6 +100,9 @@ export interface SupplyChainLeaderboardRow {
 
 export interface SupplyChainLeaderboardResponse {
   horizon_days: number;
+  fee_buy_pct: number;
+  fee_sell_pct: number;
+  round_trip_breakeven_pct: number;
   no_pyramiding_enforced: boolean;
   top5_by_sortino: string[];
   rows: SupplyChainLeaderboardRow[];

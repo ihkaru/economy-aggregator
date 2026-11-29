@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::types::AggregatorCandle;
 use crate::features::analytics::smh_predictive::TradeSignal;
-use crate::features::analytics::smh_predictive_math::{align_closes, lag_vec, rolling_z};
+use crate::features::analytics::smh_predictive_math::{align_closes, compute_perf_metrics, lag_vec, rolling_z};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupplyChainLagRow {
@@ -44,12 +44,16 @@ pub struct RecentSignalEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupplyChainAnalysisResponse {
     pub target: String,
+    pub backtest_start_date: String,
     pub as_of: String,
     pub horizon_days: usize,
     pub latest_price: f64,
     pub signal: TradeSignal,
     pub current_position: f64,
     pub no_pyramiding_enforced: bool,
+    pub fee_buy_pct: f64,
+    pub fee_sell_pct: f64,
+    pub round_trip_breakeven_pct: f64,
     pub signal_reason: String,
     pub forecast_ret_pct: f64,
     pub forecast_price: f64,
@@ -58,6 +62,10 @@ pub struct SupplyChainAnalysisResponse {
     pub baseline_up_rate_pct: f64,
     pub strategy_sortino: f64,
     pub buy_hold_sortino: f64,
+    pub strategy_sharpe: f64,
+    pub buy_hold_sharpe: f64,
+    pub strategy_pnl_pct: f64,
+    pub buy_hold_pnl_pct: f64,
     pub strategy_max_dd_pct: f64,
     pub buy_hold_max_dd_pct: f64,
     pub total_trades: usize,
@@ -65,35 +73,6 @@ pub struct SupplyChainAnalysisResponse {
     pub lag_matrix: Vec<SupplyChainLagRow>,
     pub recent_signals: Vec<RecentSignalEvent>,
     pub history: Vec<SupplyChainSeriesPoint>,
-}
-
-fn compute_sortino_and_mdd(daily_rets: &[f64]) -> (f64, f64) {
-    if daily_rets.len() < 20 {
-        return (0.0, 0.0);
-    }
-    let n = daily_rets.len() as f64;
-    let mean = daily_rets.iter().sum::<f64>() / n;
-    let downside_sq = daily_rets.iter().map(|&r| r.min(0.0).powi(2)).sum::<f64>() / n;
-    let downside_dev = downside_sq.sqrt();
-    let sortino = if downside_dev > 1e-12 {
-        (mean / downside_dev) * 252.0_f64.sqrt()
-    } else {
-        0.0
-    };
-    let mut eq = 1.0_f64;
-    let mut peak = 1.0_f64;
-    let mut mdd = 0.0_f64;
-    for &r in daily_rets {
-        eq *= 1.0 + r;
-        if eq > peak {
-            peak = eq;
-        }
-        let dd = (eq / peak - 1.0) * 100.0;
-        if dd < mdd {
-            mdd = dd;
-        }
-    }
-    (sortino, mdd)
 }
 
 fn log_ret(arr: &[f64], k: usize) -> Vec<f64> {
@@ -265,15 +244,15 @@ pub fn evaluate_supply_chain_lead_lag(
     let mut events: Vec<RecentSignalEvent> = Vec::new();
     let mut x_tr = Vec::new();
     let mut y_tr = Vec::new();
+    const FEE_BUY: f64 = 0.004;
+    const FEE_SELL: f64 = 0.004;
     let mut cur_pos = 0.0_f64;
     let mut total_trades = 0usize;
+    let mut backtest_start_date: Option<String> = None;
 
     for t in 0..n {
-        if t > 0 && cur_pos >= 0.0 && sigs[t - 1].is_some() {
-            let r_day = close[t] / close[t - 1] - 1.0;
-            strat_daily_rets.push(cur_pos * r_day);
-            bh_daily_rets.push(r_day);
-        }
+        let mut fee_today = 0.0_f64;
+        let prev_pos_day = cur_pos;
         if t >= h {
             let k = t - h;
             if best_x[k].is_finite() && y[k].is_finite() {
@@ -282,6 +261,9 @@ pub fn evaluate_supply_chain_lead_lag(
             }
         }
         if x_tr.len() >= 250 && best_x[t].is_finite() {
+            if backtest_start_date.is_none() {
+                backtest_start_date = Some(dates[t].format("%Y-%m-%d").to_string());
+            }
             let m = x_tr.len() as f64;
             let mx = x_tr.iter().sum::<f64>() / m;
             let my = y_tr.iter().sum::<f64>() / m;
@@ -289,7 +271,8 @@ pub fn evaluate_supply_chain_lead_lag(
             let cov = x_tr.iter().zip(y_tr.iter()).map(|(&xi, &yi)| (xi - mx) * (yi - my)).sum::<f64>();
             let p_log = my + (cov / vx) * (best_x[t] - mx);
             let p_pct = (p_log.exp() - 1.0) * 100.0;
-            let sig = if p_pct >= 0.50 {
+            // Require > 0.80% round-trip fee breakeven (0.85%) to enter BUY
+            let sig = if p_pct >= 0.85 {
                 TradeSignal::Buy
             } else if p_pct <= -0.25 {
                 TradeSignal::Sell
@@ -302,11 +285,13 @@ pub fn evaluate_supply_chain_lead_lag(
                 (false, TradeSignal::Buy) => {
                     cur_pos = 1.0;
                     total_trades += 1;
+                    fee_today = FEE_BUY;
                     (TradeSignal::Buy, Some("BUY_ENTRY"))
                 }
                 (true, TradeSignal::Sell) => {
                     cur_pos = 0.0;
                     total_trades += 1;
+                    fee_today = FEE_SELL;
                     (TradeSignal::Sell, Some("SELL_EXIT"))
                 }
                 _ => (TradeSignal::Hold, None),
@@ -331,9 +316,16 @@ pub fn evaluate_supply_chain_lead_lag(
                 oos_m.push(my);
             }
         }
+        if t > 0 && backtest_start_date.is_some() {
+            let r_day = close[t] / close[t - 1] - 1.0;
+            strat_daily_rets.push(prev_pos_day * r_day - fee_today);
+            bh_daily_rets.push(r_day);
+        }
     }
-    let (strategy_sortino, strategy_max_dd_pct) = compute_sortino_and_mdd(&strat_daily_rets);
-    let (buy_hold_sortino, buy_hold_max_dd_pct) = compute_sortino_and_mdd(&bh_daily_rets);
+    let (strategy_sortino, strategy_sharpe, strategy_max_dd_pct, strategy_pnl_pct) =
+        compute_perf_metrics(&strat_daily_rets);
+    let (buy_hold_sortino, buy_hold_sharpe, buy_hold_max_dd_pct, buy_hold_pnl_pct) =
+        compute_perf_metrics(&bh_daily_rets);
     events.reverse();
     let recent_signals: Vec<RecentSignalEvent> = events.into_iter().take(12).collect();
 
@@ -373,12 +365,16 @@ pub fn evaluate_supply_chain_lead_lag(
     let lag_matrix = all_rows.into_iter().take(18).map(|(_, row, _)| row).collect();
     Some(SupplyChainAnalysisResponse {
         target: target.to_string(),
+        backtest_start_date: backtest_start_date.unwrap_or_else(|| dates[0].format("%Y-%m-%d").to_string()),
         as_of: dates[last].format("%Y-%m-%d").to_string(),
         horizon_days: h,
         latest_price: close[last],
         signal: last_sig,
         current_position: positions[last],
         no_pyramiding_enforced: true,
+        fee_buy_pct: 0.4,
+        fee_sell_pct: 0.4,
+        round_trip_breakeven_pct: 0.8,
         signal_reason: reason,
         forecast_ret_pct: last_ret,
         forecast_price: pred_px[last].unwrap_or(close[last]),
@@ -387,6 +383,10 @@ pub fn evaluate_supply_chain_lead_lag(
         baseline_up_rate_pct: up_pct,
         strategy_sortino,
         buy_hold_sortino,
+        strategy_sharpe,
+        buy_hold_sharpe,
+        strategy_pnl_pct,
+        buy_hold_pnl_pct,
         strategy_max_dd_pct,
         buy_hold_max_dd_pct,
         total_trades,

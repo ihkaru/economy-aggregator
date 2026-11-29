@@ -189,6 +189,29 @@ pub(crate) fn max_drawdown_pct(rets: &[f64]) -> f64 {
     mdd
 }
 
+/// Returns `(sortino, sharpe, max_dd_pct, total_pnl_pct)` from daily simple returns.
+pub(crate) fn compute_perf_metrics(daily_rets: &[f64]) -> (f64, f64, f64, f64) {
+    if daily_rets.len() < 20 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let n = daily_rets.len() as f64;
+    let mean = daily_rets.iter().sum::<f64>() / n;
+    let std_dev = (daily_rets.iter().map(|&r| (r - mean).powi(2)).sum::<f64>() / n).sqrt();
+    let downside_dev = (daily_rets.iter().map(|&r| r.min(0.0).powi(2)).sum::<f64>() / n).sqrt();
+    let sortino = if downside_dev > 1e-12 { (mean / downside_dev) * 252.0_f64.sqrt() } else { 0.0 };
+    let sharpe = if std_dev > 1e-12 { (mean / std_dev) * 252.0_f64.sqrt() } else { 0.0 };
+    let mut eq = 1.0_f64;
+    let mut peak = 1.0_f64;
+    let mut mdd = 0.0_f64;
+    for &r in daily_rets {
+        eq *= 1.0 + r;
+        if eq > peak { peak = eq; }
+        let dd = (eq / peak - 1.0) * 100.0;
+        if dd < mdd { mdd = dd; }
+    }
+    (sortino, sharpe, mdd, (eq - 1.0) * 100.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
