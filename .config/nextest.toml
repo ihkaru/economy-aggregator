@@ -10,3 +10,9 @@ max-threads = 1
 filter = "binary(test_latency_sla)"
 test-group = "serial-sla"
 threads-required = "num-test-threads"
+
+[profile.ci]
+inherits = "default"
+fail-fast = false
+retries = 1
+slow-timeout = { period = "60s", terminate-after = 2 }

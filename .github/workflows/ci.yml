@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  frontend-build:
+    name: Frontend Build (Bun + Vite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install & Build Web UI
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+  build-test-archive:
+    name: Build Nextest Archive
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mold & native deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - name: Archive Nextest Binaries
+        run: cargo nextest archive --archive-file nextest-archive.tar.zst --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nextest-archive
+          path: nextest-archive.tar.zst
+          retention-days: 1
+
+  test-matrix:
+    name: Nextest Slice ${{ matrix.slice }}/4
+    needs: build-test-archive
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3, 4]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nextest-archive
+      - uses: taiki-e/install-action@nextest
+      - name: Run Partitioned Tests
+        run: |
+          cargo nextest run \
+            --archive-file nextest-archive.tar.zst \
+            --profile ci \
+            --partition slice:${{ matrix.slice }}/4 \
+            --junit-path target/nextest/ci/junit-${{ matrix.slice }}.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: junit-results-${{ matrix.slice }}
+          path: target/nextest/ci/junit-${{ matrix.slice }}.xml
+          retention-days: 3
+
+  doctest-and-clippy:
+    name: Doctests & Clippy
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mold & native deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Doctests
+        run: cargo test --doc --locked
+      - name: Run Clippy
+        run: cargo clippy --all-targets --locked
+
+  ci-success:
+    name: CI Success
+    needs: [frontend-build, test-matrix, doctest-and-clippy]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: re-actors/alls-green@release/v1
+        with:
+          jobs: ${{ toJSON(needs) }}
