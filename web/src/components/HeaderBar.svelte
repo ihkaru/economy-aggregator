@@ -15,6 +15,7 @@
   export let onOpenAtlas: () => void = () => {};
   export let onOpenSmh: () => void = () => {};
   export let onOpenSupplyChain: () => void = () => {};
+  export let onOpenShannonKelly: () => void = () => {};
   export let onOpenPredictions: () => void = () => {};
   export let onOpenLauncher: () => void = () => {};
   export let activeView: string = 'terminal';
@@ -138,6 +139,16 @@
     >
       <Icons name="activity" size={12} />
       <span>SUPPLY CHAIN</span>
+    </button>
+
+    <button
+      class="nav-tool-btn"
+      class:active-nav={activeView === 'shannon_kelly'}
+      on:click={onOpenShannonKelly}
+      title="Shannon's Demon + Macro-Shield Dual-Preset Portfolio (TSM + Asset X + Cash)"
+    >
+      <Icons name="layers" size={12} />
+      <span>SHANNON KELLY</span>
     </button>
 
     <button class="nav-tool-btn" on:click={onOpenCalendar} title="Macroeconomic Calendar (SDMX / Point-in-Time)">

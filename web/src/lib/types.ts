@@ -158,7 +158,7 @@ export interface PredictionMarketCandle {
   venue: string;
 }
 
-export type AppViewId = 'terminal' | 'atlas' | 'smh' | 'supply_chain' | 'macro' | 'predictions' | 'consensus' | 'lakehouse' | 'integrity' | 'subscriptions';
+export type AppViewId = 'terminal' | 'atlas' | 'smh' | 'supply_chain' | 'shannon_kelly' | 'macro' | 'predictions' | 'consensus' | 'lakehouse' | 'integrity' | 'subscriptions';
 
 export interface SubscriptionItem {
   source: string;

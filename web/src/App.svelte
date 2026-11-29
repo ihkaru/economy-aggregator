@@ -12,6 +12,7 @@
   import LiquidityAtlasView from './components/views/LiquidityAtlasView.svelte';
   import SmhPredictiveView from './components/views/SmhPredictiveView.svelte';
   import SupplyChainView from './components/views/SupplyChainView.svelte';
+  import ShannonKellyView from './components/views/ShannonKellyView.svelte';
   import PredictionMarketsView from './components/views/PredictionMarketsView.svelte';
   import ConsensusMatrixView from './components/views/ConsensusMatrixView.svelte';
   import LakehouseExplorerView from './components/views/LakehouseExplorerView.svelte';
@@ -40,7 +41,9 @@
       ? 'smh'
       : (typeof window !== 'undefined' && window.location.hash === '#supply-chain')
         ? 'supply_chain'
-        : 'terminal';
+        : (typeof window !== 'undefined' && window.location.hash === '#shannon-kelly')
+          ? 'shannon_kelly'
+          : 'terminal';
   let isLauncherOpen: boolean = false;
   let isModalOpen: boolean = false;
   let isCalendarOpen: boolean = false;
@@ -183,6 +186,12 @@
         window.location.hash = activeView === 'supply_chain' ? '#supply-chain' : '';
       }
     }}
+    onOpenShannonKelly={() => {
+      activeView = activeView === 'shannon_kelly' ? 'terminal' : 'shannon_kelly';
+      if (typeof window !== 'undefined') {
+        window.location.hash = activeView === 'shannon_kelly' ? '#shannon-kelly' : '';
+      }
+    }}
     onOpenCalendar={() => (isCalendarOpen = !isCalendarOpen)}
     onOpenPredictions={() => (isPredictionModalOpen = true)}
     onOpenLauncher={() => (isLauncherOpen = true)}
@@ -248,6 +257,8 @@
     <div class="view-viewport"><SmhPredictiveView /></div>
   {:else if activeView === 'supply_chain'}
     <div class="view-viewport"><SupplyChainView /></div>
+  {:else if activeView === 'shannon_kelly'}
+    <div class="view-viewport"><ShannonKellyView /></div>
   {:else if activeView === 'macro'}
     <div class="view-viewport"><MacroHubView /></div>
   {:else if activeView === 'predictions'}
@@ -292,7 +303,7 @@
     onSelectView={(v) => {
       activeView = v;
       if (typeof window !== 'undefined') {
-        window.location.hash = v === 'atlas' ? '#atlas' : v === 'smh' ? '#smh' : v === 'supply_chain' ? '#supply-chain' : '';
+        window.location.hash = v === 'atlas' ? '#atlas' : v === 'smh' ? '#smh' : v === 'supply_chain' ? '#supply-chain' : v === 'shannon_kelly' ? '#shannon-kelly' : '';
       }
     }}
     onClose={() => (isLauncherOpen = false)}

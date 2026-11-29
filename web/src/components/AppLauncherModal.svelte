@@ -61,6 +61,16 @@
       shortcut: 'C',
     },
     {
+      id: 'shannon_kelly',
+      title: 'Shannon Kelly Portfolio',
+      category: 'PORTFOLIO ENGINE',
+      description: 'Low-DD Macro Shield (20/20/60) & High-CAGR Shannon (40/40/20) dual presets.',
+      badge: 'TSM + X',
+      icon: 'layers',
+      accentColor: '#22d3ee',
+      shortcut: 'K',
+    },
+    {
       id: 'macro',
       title: 'Macro Hub',
       category: 'MACROECONOMICS',
