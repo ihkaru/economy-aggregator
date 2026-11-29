@@ -26,6 +26,8 @@ pub struct SupplyChainLeaderboardRow {
     pub buy_hold_sharpe: f64,
     pub strategy_pnl_pct: f64,
     pub buy_hold_pnl_pct: f64,
+    pub strategy_cagr_pct: f64,
+    pub buy_hold_cagr_pct: f64,
     pub strategy_max_dd_pct: f64,
     pub buy_hold_max_dd_pct: f64,
     pub oos_r2_pct: f64,
@@ -58,7 +60,7 @@ pub fn build_supply_chain_leaderboard(
 
     let mut rows = Vec::new();
     for t in targets {
-        if let Some(res) = build_supply_chain_analysis(lake_dir, &t, as_of, horizon_days, 365) {
+        if let Ok(res) = build_supply_chain_analysis(lake_dir, &t, as_of, None, None, horizon_days, 365) {
             let (last_date, last_act) = res
                 .recent_signals
                 .first()
@@ -78,6 +80,8 @@ pub fn build_supply_chain_leaderboard(
                 buy_hold_sharpe: res.buy_hold_sharpe,
                 strategy_pnl_pct: res.strategy_pnl_pct,
                 buy_hold_pnl_pct: res.buy_hold_pnl_pct,
+                strategy_cagr_pct: res.strategy_cagr_pct,
+                buy_hold_cagr_pct: res.buy_hold_cagr_pct,
                 strategy_max_dd_pct: res.strategy_max_dd_pct,
                 buy_hold_max_dd_pct: res.buy_hold_max_dd_pct,
                 oos_r2_pct: res.oos_r2_pct,
@@ -108,9 +112,11 @@ pub fn build_supply_chain_analysis(
     lake_dir: &Path,
     target: &str,
     as_of: NaiveDate,
+    data_start_date: Option<NaiveDate>,
+    run_start_date: Option<NaiveDate>,
     horizon_days: usize,
     range_days: usize,
-) -> Option<SupplyChainAnalysisResponse> {
+) -> Result<SupplyChainAnalysisResponse, String> {
     let tgt = target.trim().to_ascii_uppercase();
     let mgr = SupplyChainManager::new(lake_dir);
     let suppliers = mgr.suppliers_for(&tgt);
@@ -125,7 +131,7 @@ pub fn build_supply_chain_analysis(
 
     let target_candles = read_px(&tgt);
     if target_candles.is_empty() {
-        return None;
+        return Err(format!("No lakehouse candles found for target '{}'.", tgt));
     }
     let supplier_candles: Vec<(String, Vec<AggregatorCandle>)> = suppliers
         .into_iter()
@@ -140,6 +146,8 @@ pub fn build_supply_chain_analysis(
     evaluate_supply_chain_lead_lag(
         &tgt,
         as_of,
+        data_start_date,
+        run_start_date,
         horizon_days,
         range_days,
         &target_candles,

@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::types::AggregatorCandle;
 use crate::features::analytics::smh_predictive::TradeSignal;
-use crate::features::analytics::smh_predictive_math::{align_closes, compute_perf_metrics, lag_vec, rolling_z};
+use crate::features::analytics::smh_predictive_math::{
+    align_closes, compute_perf_metrics, lag_vec, log_ret, newey_west_t_1d, pearson_r, rolling_z,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupplyChainLagRow {
@@ -44,6 +46,9 @@ pub struct RecentSignalEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupplyChainAnalysisResponse {
     pub target: String,
+    pub earliest_available_date: String,
+    pub latest_available_date: String,
+    pub data_start_date: String,
     pub backtest_start_date: String,
     pub as_of: String,
     pub horizon_days: usize,
@@ -66,6 +71,8 @@ pub struct SupplyChainAnalysisResponse {
     pub buy_hold_sharpe: f64,
     pub strategy_pnl_pct: f64,
     pub buy_hold_pnl_pct: f64,
+    pub strategy_cagr_pct: f64,
+    pub buy_hold_cagr_pct: f64,
     pub strategy_max_dd_pct: f64,
     pub buy_hold_max_dd_pct: f64,
     pub total_trades: usize,
@@ -75,79 +82,49 @@ pub struct SupplyChainAnalysisResponse {
     pub history: Vec<SupplyChainSeriesPoint>,
 }
 
-fn log_ret(arr: &[f64], k: usize) -> Vec<f64> {
-    let mut out = vec![f64::NAN; arr.len()];
-    for i in k..arr.len() {
-        if arr[i].is_finite() && arr[i - k].is_finite() && arr[i - k] > 0.0 && arr[i] > 0.0 {
-            out[i] = (arr[i] / arr[i - k]).ln();
-        }
-    }
-    out
-}
-
-fn pearson_r(a: &[f64], b: &[f64]) -> f64 {
-    let n = a.len().min(b.len());
-    if n < 30 {
-        return 0.0;
-    }
-    let ma = a[..n].iter().sum::<f64>() / (n as f64);
-    let mb = b[..n].iter().sum::<f64>() / (n as f64);
-    let mut num = 0.0;
-    let mut da = 0.0;
-    let mut db = 0.0;
-    for i in 0..n {
-        let xa = a[i] - ma;
-        let xb = b[i] - mb;
-        num += xa * xb;
-        da += xa * xa;
-        db += xb * xb;
-    }
-    let den = (da * db).sqrt();
-    if den > 1e-15 { num / den } else { 0.0 }
-}
-
-fn newey_west_t_1d(x: &[f64], y: &[f64], max_lag: usize) -> f64 {
-    let n = x.len();
-    if n < 30 {
-        return 0.0;
-    }
-    let mx = x.iter().sum::<f64>() / (n as f64);
-    let my = y.iter().sum::<f64>() / (n as f64);
-    let var_x = x.iter().map(|&v| (v - mx).powi(2)).sum::<f64>();
-    if var_x < 1e-15 {
-        return 0.0;
-    }
-    let slope = x.iter().zip(y.iter()).map(|(&xi, &yi)| (xi - mx) * (yi - my)).sum::<f64>() / var_x;
-    let intercept = my - slope * mx;
-    let e: Vec<f64> = x.iter().zip(y.iter()).map(|(&xi, &yi)| yi - (intercept + slope * xi)).collect();
-    let dx: Vec<f64> = x.iter().map(|&xi| xi - mx).collect();
-    let mut s_val = (0..n).map(|i| (e[i] * dx[i]).powi(2)).sum::<f64>();
-    for l in 1..=max_lag.min(n - 1) {
-        let w = 1.0 - (l as f64) / ((max_lag + 1) as f64);
-        let g: f64 = (l..n).map(|i| e[i] * dx[i] * e[i - l] * dx[i - l]).sum();
-        s_val += 2.0 * w * g;
-    }
-    let se = (s_val.max(1e-18) / (var_x * var_x)).sqrt();
-    slope / se
-}
-
 pub fn evaluate_supply_chain_lead_lag(
     target: &str,
     as_of: NaiveDate,
+    data_start_date: Option<NaiveDate>,
+    run_start_date: Option<NaiveDate>,
     horizon_days: usize,
     range_days: usize,
     target_candles: &[AggregatorCandle],
     supplier_candles: &[(String, Vec<AggregatorCandle>)],
-) -> Option<SupplyChainAnalysisResponse> {
-    let mut t_map = BTreeMap::new();
+) -> Result<SupplyChainAnalysisResponse, String> {
+    let mut raw_map = BTreeMap::new();
     for c in target_candles {
         let d = c.timestamp_utc.date_naive();
         if d <= as_of && c.close.is_finite() && c.close > 0.0 {
-            t_map.insert(d, c.close);
+            raw_map.insert(d, c.close);
         }
     }
-    if t_map.len() < 350 {
-        return None;
+    if raw_map.len() < 300 {
+        return Err(format!("Insufficient {} history (found {} bars, need >= 300).", target, raw_map.len()));
+    }
+    let earliest_avail = *raw_map.keys().next().unwrap();
+    let latest_avail = *raw_map.keys().next_back().unwrap();
+    let eff_data_start = data_start_date.unwrap_or(earliest_avail);
+    if eff_data_start < earliest_avail {
+        return Err(format!("Data start date ({}) is earlier than earliest available bar ({}).", eff_data_start, earliest_avail));
+    }
+    if eff_data_start > latest_avail {
+        return Err(format!("Data start date ({}) exceeds latest available bar ({}).", eff_data_start, latest_avail));
+    }
+    let eff_run_start = run_start_date.unwrap_or(eff_data_start);
+    if eff_run_start < eff_data_start {
+        return Err(format!("Run start date ({}) cannot be earlier than Data start date ({}).", eff_run_start, eff_data_start));
+    }
+    if eff_run_start > latest_avail {
+        return Err(format!("Run start date ({}) exceeds latest available bar ({}).", eff_run_start, latest_avail));
+    }
+
+    let t_map: BTreeMap<NaiveDate, f64> = raw_map.into_iter().filter(|(d, _)| *d >= eff_data_start).collect();
+    if t_map.len() < 300 {
+        return Err(format!(
+            "Data start date ({}) leaves only {} bars before {}; need >= 300 bars for warmup.",
+            eff_data_start, t_map.len(), latest_avail
+        ));
     }
     let dates: Vec<NaiveDate> = t_map.keys().copied().collect();
     let close: Vec<f64> = t_map.values().copied().collect();
@@ -239,15 +216,11 @@ pub fn evaluate_supply_chain_lead_lag(
     let mut oos_p = Vec::new();
     let mut oos_a = Vec::new();
     let mut oos_m = Vec::new();
-    let mut strat_daily_rets = Vec::new();
-    let mut bh_daily_rets = Vec::new();
+    let mut strat_daily_rets = Vec::new(); let mut bh_daily_rets = Vec::new();
     let mut events: Vec<RecentSignalEvent> = Vec::new();
-    let mut x_tr = Vec::new();
-    let mut y_tr = Vec::new();
-    const FEE_BUY: f64 = 0.004;
-    const FEE_SELL: f64 = 0.004;
-    let mut cur_pos = 0.0_f64;
-    let mut total_trades = 0usize;
+    let mut x_tr = Vec::new(); let mut y_tr = Vec::new();
+    const FEE_BUY: f64 = 0.004; const FEE_SELL: f64 = 0.004;
+    let mut cur_pos = 0.0_f64; let mut total_trades = 0usize;
     let mut backtest_start_date: Option<String> = None;
 
     for t in 0..n {
@@ -260,7 +233,7 @@ pub fn evaluate_supply_chain_lead_lag(
                 y_tr.push(y[k]);
             }
         }
-        if x_tr.len() >= 250 && best_x[t].is_finite() {
+        if x_tr.len() >= 250 && best_x[t].is_finite() && dates[t] >= eff_run_start {
             if backtest_start_date.is_none() {
                 backtest_start_date = Some(dates[t].format("%Y-%m-%d").to_string());
             }
@@ -322,9 +295,15 @@ pub fn evaluate_supply_chain_lead_lag(
             bh_daily_rets.push(r_day);
         }
     }
-    let (strategy_sortino, strategy_sharpe, strategy_max_dd_pct, strategy_pnl_pct) =
+    if strat_daily_rets.len() < 20 {
+        return Err(format!(
+            "Run start date ({}) leaves only {} tradable days after model warmup (need >= 20).",
+            eff_run_start, strat_daily_rets.len()
+        ));
+    }
+    let (strategy_sortino, strategy_sharpe, strategy_max_dd_pct, strategy_pnl_pct, strategy_cagr_pct) =
         compute_perf_metrics(&strat_daily_rets);
-    let (buy_hold_sortino, buy_hold_sharpe, buy_hold_max_dd_pct, buy_hold_pnl_pct) =
+    let (buy_hold_sortino, buy_hold_sharpe, buy_hold_max_dd_pct, buy_hold_pnl_pct, buy_hold_cagr_pct) =
         compute_perf_metrics(&bh_daily_rets);
     events.reverse();
     let recent_signals: Vec<RecentSignalEvent> = events.into_iter().take(12).collect();
@@ -342,11 +321,26 @@ pub fn evaluate_supply_chain_lead_lag(
     let last = n - 1;
     let last_ret = pred_ret[last].unwrap_or(0.0);
     let last_sig = sigs[last].unwrap_or(TradeSignal::Hold);
+    let last_pos = positions[last];
     let reason = match &best_row {
-        Some(r) => format!(
-            "{:?} ({}d): Driver {} lag {}d (r_oos={:+.3}, NW-t={:+.2}) projects {:+.2}%",
-            last_sig, h, r.feature, r.lag_days, r.r_oos, r.newey_west_t, last_ret
-        ),
+        Some(r) => match last_sig {
+            TradeSignal::Buy => format!(
+                "Enter 1.0x Long — {} (lag {}d, OOS r={:+.2}) projects {:+.2}% over {}d (clears 0.8% fee)",
+                r.feature, r.lag_days, r.r_oos, last_ret, h
+            ),
+            TradeSignal::Sell => format!(
+                "Exit to Cash — {} (lag {}d, OOS r={:+.2}) projects {:+.2}% over {}d",
+                r.feature, r.lag_days, r.r_oos, last_ret, h
+            ),
+            TradeSignal::Hold if last_pos > 0.5 => format!(
+                "Hold 1.0x Long (no pyramiding) — {} (lag {}d) projects {:+.2}% over {}d",
+                r.feature, r.lag_days, last_ret, h
+            ),
+            TradeSignal::Hold => format!(
+                "Stay in Cash (0.0x) — {} (lag {}d) projects {:+.2}% (needs >= +0.85% to clear 0.8% fee)",
+                r.feature, r.lag_days, last_ret
+            ),
+        },
         None => "Insufficient supplier history".to_string(),
     };
 
@@ -363,8 +357,11 @@ pub fn evaluate_supply_chain_lead_lag(
         .collect();
 
     let lag_matrix = all_rows.into_iter().take(18).map(|(_, row, _)| row).collect();
-    Some(SupplyChainAnalysisResponse {
+    Ok(SupplyChainAnalysisResponse {
         target: target.to_string(),
+        earliest_available_date: earliest_avail.format("%Y-%m-%d").to_string(),
+        latest_available_date: latest_avail.format("%Y-%m-%d").to_string(),
+        data_start_date: eff_data_start.format("%Y-%m-%d").to_string(),
         backtest_start_date: backtest_start_date.unwrap_or_else(|| dates[0].format("%Y-%m-%d").to_string()),
         as_of: dates[last].format("%Y-%m-%d").to_string(),
         horizon_days: h,
@@ -387,6 +384,8 @@ pub fn evaluate_supply_chain_lead_lag(
         buy_hold_sharpe,
         strategy_pnl_pct,
         buy_hold_pnl_pct,
+        strategy_cagr_pct,
+        buy_hold_cagr_pct,
         strategy_max_dd_pct,
         buy_hold_max_dd_pct,
         total_trades,

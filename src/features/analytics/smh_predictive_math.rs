@@ -189,10 +189,10 @@ pub(crate) fn max_drawdown_pct(rets: &[f64]) -> f64 {
     mdd
 }
 
-/// Returns `(sortino, sharpe, max_dd_pct, total_pnl_pct)` from daily simple returns.
-pub(crate) fn compute_perf_metrics(daily_rets: &[f64]) -> (f64, f64, f64, f64) {
+/// Returns `(sortino, sharpe, max_dd_pct, total_pnl_pct, cagr_pct)` from daily simple returns.
+pub(crate) fn compute_perf_metrics(daily_rets: &[f64]) -> (f64, f64, f64, f64, f64) {
     if daily_rets.len() < 20 {
-        return (0.0, 0.0, 0.0, 0.0);
+        return (0.0, 0.0, 0.0, 0.0, 0.0);
     }
     let n = daily_rets.len() as f64;
     let mean = daily_rets.iter().sum::<f64>() / n;
@@ -209,7 +209,54 @@ pub(crate) fn compute_perf_metrics(daily_rets: &[f64]) -> (f64, f64, f64, f64) {
         let dd = (eq / peak - 1.0) * 100.0;
         if dd < mdd { mdd = dd; }
     }
-    (sortino, sharpe, mdd, (eq - 1.0) * 100.0)
+    let years = n / 252.0;
+    let cagr = if eq > 0.0 && years > 0.05 { (eq.powf(1.0 / years) - 1.0) * 100.0 } else { 0.0 };
+    (sortino, sharpe, mdd, (eq - 1.0) * 100.0, cagr)
+}
+
+pub(crate) fn log_ret(arr: &[f64], k: usize) -> Vec<f64> {
+    let mut out = vec![f64::NAN; arr.len()];
+    for i in k..arr.len() {
+        if arr[i].is_finite() && arr[i - k].is_finite() && arr[i - k] > 0.0 && arr[i] > 0.0 {
+            out[i] = (arr[i] / arr[i - k]).ln();
+        }
+    }
+    out
+}
+
+pub(crate) fn pearson_r(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    if n < 30 { return 0.0; }
+    let ma = a[..n].iter().sum::<f64>() / (n as f64);
+    let mb = b[..n].iter().sum::<f64>() / (n as f64);
+    let (mut num, mut da, mut db) = (0.0, 0.0, 0.0);
+    for i in 0..n {
+        let (xa, xb) = (a[i] - ma, b[i] - mb);
+        num += xa * xb; da += xa * xa; db += xb * xb;
+    }
+    let den = (da * db).sqrt();
+    if den > 1e-15 { num / den } else { 0.0 }
+}
+
+pub(crate) fn newey_west_t_1d(x: &[f64], y: &[f64], max_lag: usize) -> f64 {
+    let n = x.len();
+    if n < 30 { return 0.0; }
+    let mx = x.iter().sum::<f64>() / (n as f64);
+    let my = y.iter().sum::<f64>() / (n as f64);
+    let var_x = x.iter().map(|&v| (v - mx).powi(2)).sum::<f64>();
+    if var_x < 1e-15 { return 0.0; }
+    let slope = x.iter().zip(y.iter()).map(|(&xi, &yi)| (xi - mx) * (yi - my)).sum::<f64>() / var_x;
+    let intercept = my - slope * mx;
+    let e: Vec<f64> = x.iter().zip(y.iter()).map(|(&xi, &yi)| yi - (intercept + slope * xi)).collect();
+    let dx: Vec<f64> = x.iter().map(|&xi| xi - mx).collect();
+    let mut s_val = (0..n).map(|i| (e[i] * dx[i]).powi(2)).sum::<f64>();
+    for l in 1..=max_lag.min(n - 1) {
+        let w = 1.0 - (l as f64) / ((max_lag + 1) as f64);
+        let g: f64 = (l..n).map(|i| e[i] * dx[i] * e[i - l] * dx[i - l]).sum();
+        s_val += 2.0 * w * g;
+    }
+    let se = (s_val.max(1e-18) / (var_x * var_x)).sqrt();
+    slope / se
 }
 
 #[cfg(test)]

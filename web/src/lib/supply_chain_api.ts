@@ -45,6 +45,9 @@ export interface RecentSignalEvent {
 
 export interface SupplyChainAnalysisResponse {
   target: string;
+  earliest_available_date: string;
+  latest_available_date: string;
+  data_start_date: string;
   backtest_start_date: string;
   as_of: string;
   horizon_days: number;
@@ -67,6 +70,8 @@ export interface SupplyChainAnalysisResponse {
   buy_hold_sharpe: number;
   strategy_pnl_pct: number;
   buy_hold_pnl_pct: number;
+  strategy_cagr_pct: number;
+  buy_hold_cagr_pct: number;
   strategy_max_dd_pct: number;
   buy_hold_max_dd_pct: number;
   total_trades: number;
@@ -90,6 +95,8 @@ export interface SupplyChainLeaderboardRow {
   buy_hold_sharpe: number;
   strategy_pnl_pct: number;
   buy_hold_pnl_pct: number;
+  strategy_cagr_pct: number;
+  buy_hold_cagr_pct: number;
   strategy_max_dd_pct: number;
   buy_hold_max_dd_pct: number;
   oos_r2_pct: number;
@@ -155,9 +162,13 @@ export async function deleteSupplyChainEdge(target: string, supplier: string): P
 export async function fetchSupplyChainAnalysis(
   target: string,
   horizon: number = 21,
-  range: string = '1y'
+  range: string = '1y',
+  dataStart?: string,
+  runStart?: string
 ): Promise<SupplyChainAnalysisResponse> {
   const params = new URLSearchParams({ target, horizon: String(horizon), range });
+  if (dataStart?.trim()) params.set('data_start', dataStart.trim());
+  if (runStart?.trim()) params.set('run_start', runStart.trim());
   const res = await scFetch(`${API_BASE}/v1/analytics/supply-chain?${params.toString()}`);
   if (!res.ok) throw new Error(await res.text());
   const body = await res.json();

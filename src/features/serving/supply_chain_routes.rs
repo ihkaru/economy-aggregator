@@ -38,6 +38,8 @@ pub struct SupplyChainAnalysisQuery {
     pub horizon: Option<usize>,
     pub range: Option<String>,
     pub as_of: Option<String>,
+    pub data_start: Option<String>,
+    pub run_start: Option<String>,
 }
 
 pub async fn get_supply_chain_graph_handler(
@@ -119,24 +121,27 @@ pub async fn query_supply_chain_analysis_handler(
         Some("all") => 365 * 10,
         _ => 365,
     };
-    let as_of = match q.as_of.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        None => Utc::now().date_naive(),
-        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid as_of date".to_string()))?,
+    let parse_opt_date = |raw: Option<&str>, label: &str| -> Result<Option<NaiveDate>, (StatusCode, String)> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(None),
+            Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map(Some)
+                .map_err(|_| (StatusCode::BAD_REQUEST, format!("Invalid {} date '{}', expected YYYY-MM-DD", label, s))),
+        }
     };
+    let as_of = parse_opt_date(q.as_of.as_deref(), "as_of")?.unwrap_or_else(|| Utc::now().date_naive());
+    let data_start = parse_opt_date(q.data_start.as_deref(), "data_start")?;
+    let run_start = parse_opt_date(q.run_start.as_deref(), "run_start")?;
     let lake_dir = state.config.lake_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
-        build_supply_chain_analysis(&lake_dir, &target, as_of, horizon, range_days)
+        build_supply_chain_analysis(&lake_dir, &target, as_of, data_start, run_start, horizon, range_days)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     match res {
-        Some(analysis) => Ok(Json(serde_json::json!({ "success": true, "analysis": analysis }))),
-        None => Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Insufficient historical lakehouse data for target or its suppliers".to_string(),
-        )),
+        Ok(analysis) => Ok(Json(serde_json::json!({ "success": true, "analysis": analysis }))),
+        Err(msg) => Err((StatusCode::BAD_REQUEST, msg)),
     }
 }
 

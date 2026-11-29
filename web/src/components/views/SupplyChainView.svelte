@@ -1,18 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
-  import {
-    createChart,
-    createSeriesMarkers,
-    ColorType,
-    LineSeries,
-    LineStyle,
-    type IChartApi,
-    type ISeriesApi,
-    type ISeriesMarkersPluginApi,
-    type LineData,
-    type SeriesMarker,
-    type Time,
-  } from 'lightweight-charts';
+  import { createSupplyChainChart, type SupplyChainChartHandle } from '../../lib/supply_chain_chart';
   import {
     deleteSupplyChainEdge,
     fetchSupplyChainAnalysis,
@@ -28,15 +16,25 @@
   let graph: SupplyChainGraph | null = null;
   let leaderboard: SupplyChainLeaderboardResponse | null = null;
   let analysis: SupplyChainAnalysisResponse | null = null;
-  let selectedTarget = 'AAPL';
+  let selectedTarget = 'GOOGL';
   let horizon = 21;
   let range = '1y';
+  let dataStartDate = '';
+  let runStartDate = '';
   let loading = false;
   let errorMsg: string | null = null;
 
+  let newSupplier = '';
+  let newRel = 'supplier';
+  let newNotes = '';
+
+  let chartContainer: HTMLElement | null = null;
+  let chartHandle: SupplyChainChartHandle | null = null;
+  let resizeObserver: ResizeObserver | null = null;
+
   function savePrefs() {
     try {
-      localStorage.setItem(PREF_KEY, JSON.stringify({ target: selectedTarget, horizon, range }));
+      localStorage.setItem(PREF_KEY, JSON.stringify({ target: selectedTarget, horizon, range, dataStartDate, runStartDate }));
     } catch {}
   }
 
@@ -48,38 +46,36 @@
       if (p?.target) selectedTarget = String(p.target);
       if (p?.horizon === 5 || p?.horizon === 21) horizon = p.horizon;
       if (typeof p?.range === 'string') range = p.range;
+      if (typeof p?.dataStartDate === 'string') dataStartDate = p.dataStartDate;
+      if (typeof p?.runStartDate === 'string') runStartDate = p.runStartDate;
       return Boolean(p?.target);
     } catch {
       return false;
     }
   }
 
-  let newSupplier = '';
-  let newRel = 'supplier';
-  let newNotes = '';
-
-  let chartContainer: HTMLElement | null = null;
-  let chart: IChartApi | null = null;
-  let priceSeries: ISeriesApi<'Line'> | null = null;
-  let fcSeries: ISeriesApi<'Line'> | null = null;
-  let markersPlugin: ISeriesMarkersPluginApi<Time> | null = null;
-  let resizeObserver: ResizeObserver | null = null;
+  function validateDates(): string | null {
+    const earliest = analysis?.earliest_available_date;
+    const latest = analysis?.latest_available_date;
+    if (dataStartDate && earliest && dataStartDate < earliest) {
+      return `Sanity check failed: Data Start (${dataStartDate}) is earlier than earliest available bar (${earliest}).`;
+    }
+    if (dataStartDate && runStartDate && runStartDate < dataStartDate) {
+      return `Sanity check failed: Run Start (${runStartDate}) cannot be earlier than Data Start (${dataStartDate}).`;
+    }
+    if (runStartDate && latest && runStartDate > latest) {
+      return `Sanity check failed: Run Start (${runStartDate}) exceeds latest available bar (${latest}).`;
+    }
+    return null;
+  }
 
   function ensureChart() {
-    if (chartContainer && !chart) {
-      chart = createChart(chartContainer, {
-        layout: { background: { type: ColorType.Solid, color: '#090d16' }, textColor: '#94a3b8', fontSize: 11 },
-        grid: { vertLines: { color: 'rgba(148,163,184,0.07)' }, horzLines: { color: 'rgba(148,163,184,0.07)' } },
-        rightPriceScale: { borderColor: 'rgba(148,163,184,0.16)' },
-        timeScale: { borderColor: 'rgba(148,163,184,0.16)', timeVisible: true },
-      });
-      priceSeries = chart.addSeries(LineSeries, { color: '#38bdf8', lineWidth: 2, title: 'Target Close' });
-      markersPlugin = createSeriesMarkers(priceSeries, []);
-      fcSeries = chart.addSeries(LineSeries, { color: '#f59e0b', lineWidth: 2, lineStyle: LineStyle.Dashed, title: 'Supply-Chain Forecast' });
+    if (chartContainer && !chartHandle) {
+      chartHandle = createSupplyChainChart(chartContainer);
       resizeObserver = new ResizeObserver((entries) => {
         for (const entry of entries) {
           const { width, height } = entry.contentRect;
-          if (width > 0 && height > 0) chart?.applyOptions({ width, height });
+          if (width > 0 && height > 0) chartHandle?.resize(width, height);
         }
       });
       resizeObserver.observe(chartContainer);
@@ -87,51 +83,39 @@
   }
 
   async function loadAnalysis(target = selectedTarget) {
+    const changedTarget = target !== selectedTarget;
     selectedTarget = target;
+    if (changedTarget) {
+      dataStartDate = '';
+      runStartDate = '';
+    }
+    const clientErr = validateDates();
+    if (clientErr) {
+      errorMsg = clientErr;
+      return;
+    }
     savePrefs();
     loading = true;
     errorMsg = null;
     try {
-      const res = await fetchSupplyChainAnalysis(selectedTarget, horizon, range);
+      const res = await fetchSupplyChainAnalysis(selectedTarget, horizon, range, dataStartDate, runStartDate);
       analysis = res;
+      if (!dataStartDate) dataStartDate = res.data_start_date;
+      if (!runStartDate) runStartDate = res.backtest_start_date;
       await tick();
       ensureChart();
-      if (priceSeries && fcSeries && markersPlugin && chart) {
-        const pxData: LineData[] = res.history.map((p) => ({ time: p.time as Time, value: p.close }));
-        const fData: LineData[] = [];
-        const markers: SeriesMarker<Time>[] = [];
-        let prevPos = res.history.length > 0 ? res.history[0].position : 0;
-        for (const p of res.history) {
-          if (p.forecast_price !== null) fData.push({ time: p.time as Time, value: p.forecast_price });
-          if (prevPos < 0.5 && p.position > 0.5) {
-            markers.push({
-              time: p.time as Time,
-              position: 'belowBar',
-              color: '#10b981',
-              shape: 'arrowUp',
-              text: 'BUY',
-            });
-          } else if (prevPos > 0.5 && p.position < 0.5) {
-            markers.push({
-              time: p.time as Time,
-              position: 'aboveBar',
-              color: '#f43f5e',
-              shape: 'arrowDown',
-              text: 'SELL',
-            });
-          }
-          prevPos = p.position;
-        }
-        priceSeries.setData(pxData);
-        markersPlugin.setMarkers(markers);
-        fcSeries.setData(fData);
-        chart.timeScale().fitContent();
-      }
+      chartHandle?.update(res);
     } catch (e: any) {
       errorMsg = e?.message || 'Failed to load supply-chain analysis';
     } finally {
       loading = false;
     }
+  }
+
+  function resetDates() {
+    dataStartDate = '';
+    runStartDate = '';
+    loadAnalysis(selectedTarget);
   }
 
   async function addSupplier() {
@@ -189,7 +173,7 @@
 
   onDestroy(() => {
     resizeObserver?.disconnect();
-    chart?.remove();
+    chartHandle?.destroy();
   });
 
   $: currentEdges = graph?.edges.filter((e) => e.target === selectedTarget) ?? [];
@@ -199,7 +183,7 @@
 <div class="sc-shell">
   <div class="sc-header">
     <div>
-      <div class="eyebrow">PERSISTENT SUPPLY-CHAIN GRAPH &amp; LEAD-LAG ANALYZER (TOP 5 OF 20 TECH)</div>
+      <div class="eyebrow">SUPPLY-CHAIN LEAD-LAG ANALYZER · TOP 5 BY NET SORTINO</div>
       <h2 class="title">Cross-Stock Supply-Chain Signal — {selectedTarget}</h2>
     </div>
     <div class="controls">
@@ -226,6 +210,14 @@
           <button class="ctrl-btn" class:active={range === r} on:click={() => { range = r; loadAnalysis(); }}>{r.toUpperCase()}</button>
         {/each}
       </div>
+      <div class="btn-group">
+        <span class="tag">Data From</span>
+        <input type="date" class="inp" bind:value={dataStartDate} min={analysis?.earliest_available_date} max={analysis?.latest_available_date} />
+        <span class="tag">Run From</span>
+        <input type="date" class="inp" bind:value={runStartDate} min={dataStartDate || analysis?.earliest_available_date} max={analysis?.latest_available_date} />
+        <button class="add-btn" on:click={() => loadAnalysis(selectedTarget)}>APPLY</button>
+        <button class="ctrl-btn" on:click={resetDates}>RESET</button>
+      </div>
     </div>
   </div>
 
@@ -238,55 +230,62 @@
       <div class="decision-main">
         <div class="decision-top">
           <span class="price-now">{analysis.target} ${analysis.latest_price.toFixed(2)}</span>
-          <span class="tag">POS: {analysis.current_position > 0.5 ? '1.0x LONG' : '0.0x FLAT'} (NO PYRAMIDING)</span>
-          <span class="tag">FEE: {analysis.fee_buy_pct.toFixed(1)}% BUY + {analysis.fee_sell_pct.toFixed(1)}% SELL ({analysis.round_trip_breakeven_pct.toFixed(1)}% BE)</span>
-          <span class="tag">RUN: {analysis.backtest_start_date} .. {analysis.as_of}</span>
+          <span class="tag">Position: {analysis.current_position > 0.5 ? '1.0x Long (No Pyramiding)' : '0.0x Cash / Flat'}</span>
+          <span class="tag">Fees: {analysis.fee_buy_pct.toFixed(1)}% Buy + {analysis.fee_sell_pct.toFixed(1)}% Sell ({analysis.round_trip_breakeven_pct.toFixed(1)}% Breakeven)</span>
+          <span class="tag">Backtest: {analysis.backtest_start_date} &rarr; {analysis.as_of}</span>
         </div>
         <div class="decision-reason">{analysis.signal_reason}</div>
       </div>
       <div class="forecast-box">
-        <div class="fc-label">{analysis.horizon_days}D SUPPLY-CHAIN TARGET</div>
+        <div class="fc-label">{analysis.horizon_days}-DAY MODEL TARGET</div>
         <div class="fc-val">${analysis.forecast_price.toFixed(2)} ({analysis.forecast_ret_pct >= 0 ? '+' : ''}{analysis.forecast_ret_pct.toFixed(2)}%)</div>
       </div>
     </div>
 
     <div class="kpi-strip">
       <div class="kpi-card">
-        <div class="kpi-lbl">NET PNL (AFTER 0.8% RT FEE)</div>
+        <div class="kpi-lbl">NET PNL (AFTER 0.8% FEES)</div>
         <div class="kpi-val {analysis.strategy_pnl_pct >= 0 ? 'st-ok' : 'st-bad'}">{analysis.strategy_pnl_pct >= 0 ? '+' : ''}{analysis.strategy_pnl_pct.toFixed(1)}%</div>
-        <div class="kpi-sub">B&amp;H: {analysis.buy_hold_pnl_pct >= 0 ? '+' : ''}{analysis.buy_hold_pnl_pct.toFixed(1)}% · {analysis.total_trades} trades</div>
+        <div class="kpi-sub">Buy &amp; Hold: {analysis.buy_hold_pnl_pct >= 0 ? '+' : ''}{analysis.buy_hold_pnl_pct.toFixed(1)}% · {analysis.total_trades} trades</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-lbl">SORTINO RATIO (OOS)</div>
+        <div class="kpi-lbl">CAGR (ANNUALIZED)</div>
+        <div class="kpi-val {analysis.strategy_cagr_pct >= 0 ? 'st-ok' : 'st-bad'}">{analysis.strategy_cagr_pct >= 0 ? '+' : ''}{analysis.strategy_cagr_pct.toFixed(1)}%</div>
+        <div class="kpi-sub">Buy &amp; Hold: {analysis.buy_hold_cagr_pct >= 0 ? '+' : ''}{analysis.buy_hold_cagr_pct.toFixed(1)}% / yr</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-lbl">SORTINO RATIO (NET)</div>
         <div class="kpi-val">{analysis.strategy_sortino.toFixed(2)}</div>
-        <div class="kpi-sub">B&amp;H Sortino: {analysis.buy_hold_sortino.toFixed(2)}</div>
+        <div class="kpi-sub">Buy &amp; Hold: {analysis.buy_hold_sortino.toFixed(2)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-lbl">SHARPE RATIO (OOS)</div>
+        <div class="kpi-lbl">SHARPE RATIO (NET)</div>
         <div class="kpi-val">{analysis.strategy_sharpe.toFixed(2)}</div>
-        <div class="kpi-sub">B&amp;H Sharpe: {analysis.buy_hold_sharpe.toFixed(2)}</div>
+        <div class="kpi-sub">Buy &amp; Hold: {analysis.buy_hold_sharpe.toFixed(2)}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-lbl">MAX DRAWDOWN</div>
         <div class="kpi-val st-bad">{analysis.strategy_max_dd_pct.toFixed(1)}%</div>
-        <div class="kpi-sub">B&amp;H MaxDD: {analysis.buy_hold_max_dd_pct.toFixed(1)}% · Run from {analysis.backtest_start_date}</div>
+        <div class="kpi-sub">Buy &amp; Hold: {analysis.buy_hold_max_dd_pct.toFixed(1)}% · From {analysis.backtest_start_date}</div>
       </div>
     </div>
 
     <div class="chart-card">
+      <div class="tag" style="margin-bottom:6px;display:inline-block;">Blue: {analysis.target} Close · Amber Dashed: {analysis.horizon_days}D Model Forecast · Arrows: Non-Pyramiding BUY / SELL Transitions</div>
       <div class="chart-canvas" bind:this={chartContainer}></div>
     </div>
 
     <div class="bottom-grid">
       <div class="panel-card">
-        <div class="p-title">REGISTERED SUPPLIERS FOR {selectedTarget} (AUTO-SUBSCRIBED &amp; PERSISTENT)</div>
+        <div class="p-title">SUPPLY-CHAIN DRIVERS FOR {selectedTarget} (AUTO-SAVED &amp; SUBSCRIBED)</div>
         <div class="edge-form">
-          <input class="inp" placeholder="Supplier (e.g. 4063.T)" bind:value={newSupplier} />
-          <input class="inp" placeholder="Relation (foundry/wafers)" bind:value={newRel} />
-          <input class="inp" placeholder="Notes" bind:value={newNotes} />
+          <input class="inp" placeholder="Supplier ticker (e.g. 4063.T)" bind:value={newSupplier} />
+          <input class="inp" placeholder="Role (e.g. foundry, wafers)" bind:value={newRel} />
+          <input class="inp" placeholder="Notes (optional)" bind:value={newNotes} />
           <button class="add-btn" on:click={addSupplier}>+ ADD</button>
         </div>
         <div class="edge-list">
+          {#if currentEdges.length === 0}<div class="kpi-sub">No suppliers registered yet. Add one above to auto-subscribe.</div>{/if}
           {#each currentEdges as edge}
             <div class="edge-row">
               <span><b>{edge.supplier}</b> <small>({edge.relationship})</small> {edge.notes}</span>
@@ -297,10 +296,10 @@
       </div>
 
       <div class="panel-card">
-        <div class="p-title">LEAD-LAG STABILITY MATRIX (DISCOVERY &le;2022 vs OOS 2023-2026)</div>
+        <div class="p-title">LEAD-LAG STABILITY MATRIX (IN-SAMPLE &le;2022 vs OOS 2023+)</div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Driver</th><th>Lag</th><th>r_disc</th><th>r_oos</th><th>NW-t</th><th>Status</th></tr></thead>
+            <thead><tr><th>Driver</th><th>Lag</th><th>In-Sample r</th><th>OOS r</th><th>t-Stat</th><th>Regime</th></tr></thead>
             <tbody>
               {#each analysis.lag_matrix.slice(0, 10) as row}
                 <tr>
@@ -309,7 +308,7 @@
                   <td>{row.r_discovery.toFixed(3)}</td>
                   <td>{row.r_oos.toFixed(3)}</td>
                   <td>{row.newey_west_t.toFixed(2)}</td>
-                  <td class={row.status === 'SURVIVED' ? 'st-ok' : row.status === 'FLIPPED' ? 'st-bad' : 'st-warn'}>{row.status}</td>
+                  <td class={row.status === 'SURVIVED' ? 'st-ok' : row.status === 'FLIPPED' ? 'st-bad' : 'st-warn'}>{row.status === 'SURVIVED' ? 'CONSISTENT' : row.status === 'FLIPPED' ? 'REVERSED' : 'WEAK'}</td>
                 </tr>
               {/each}
             </tbody>
@@ -317,18 +316,19 @@
         </div>
       </div>
       <div class="panel-card">
-        <div class="p-title">MOST RECENT SIGNALS — {selectedTarget} (STRICT NO-PYRAMIDING 1.0x)</div>
+        <div class="p-title">RECENT TRADE TRANSITIONS — {selectedTarget} (NO PYRAMIDING)</div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Date</th><th>Action</th><th>Price</th><th>Fcst</th><th>Pos After</th></tr></thead>
+            <thead><tr><th>Date</th><th>Action</th><th>Price</th><th>{analysis.horizon_days}D Forecast</th><th>Position</th></tr></thead>
             <tbody>
+              {#if analysis.recent_signals.length === 0}<tr><td colspan="5">No trade transitions in history.</td></tr>{/if}
               {#each analysis.recent_signals as ev}
                 <tr>
                   <td>{ev.time}</td>
-                  <td class={ev.action === 'BUY_ENTRY' ? 'st-ok' : 'st-bad'}>{ev.action}</td>
+                  <td class={ev.action === 'BUY_ENTRY' ? 'st-ok' : 'st-bad'}>{ev.action === 'BUY_ENTRY' ? 'BUY (Enter 1x)' : 'SELL (Exit)'}</td>
                   <td>${ev.price.toFixed(2)}</td>
                   <td>{ev.forecast_ret_pct >= 0 ? '+' : ''}{ev.forecast_ret_pct.toFixed(2)}%</td>
-                  <td>{ev.position_after.toFixed(1)}x</td>
+                  <td>{ev.position_after > 0.5 ? '1.0x Long' : '0.0x Cash'}</td>
                 </tr>
               {/each}
             </tbody>
@@ -338,10 +338,10 @@
 
       {#if leaderboard}
         <div class="panel-card">
-          <div class="p-title">TOP TECH RANKED BY SORTINO (NO PYRAMIDING, FEE {leaderboard.fee_buy_pct.toFixed(1)}%+{leaderboard.fee_sell_pct.toFixed(1)}%, {leaderboard.horizon_days}D)</div>
+          <div class="p-title">20 TECH LEADERBOARD · RANKED BY NET SORTINO ({leaderboard.horizon_days}D · {leaderboard.round_trip_breakeven_pct.toFixed(1)}% RT FEE)</div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>#</th><th>Target</th><th>Signal</th><th>Sortino</th><th>Sharpe</th><th>MaxDD</th><th>Net PnL</th><th>B&amp;H PnL</th><th>Run From</th><th>Last Signal</th></tr></thead>
+              <thead><tr><th>#</th><th>Target</th><th>Signal</th><th>Sortino</th><th>Sharpe</th><th>CAGR</th><th>MaxDD</th><th>Net PnL</th><th>B&amp;H PnL</th><th>Run From</th><th>Last Trade</th></tr></thead>
               <tbody>
                 {#each leaderboard.rows as r, idx}
                   <tr class="click-row" class:sel-row={r.target === selectedTarget} on:click={() => loadAnalysis(r.target)}>
@@ -350,11 +350,12 @@
                     <td class={r.signal === 'BUY' ? 'st-ok' : r.signal === 'SELL' ? 'st-bad' : 'st-warn'}>{r.signal}</td>
                     <td><b>{r.strategy_sortino.toFixed(2)}</b></td>
                     <td>{r.strategy_sharpe.toFixed(2)}</td>
+                    <td class={r.strategy_cagr_pct >= 0 ? 'st-ok' : 'st-bad'}>{r.strategy_cagr_pct >= 0 ? '+' : ''}{r.strategy_cagr_pct.toFixed(1)}%</td>
                     <td>{r.strategy_max_dd_pct.toFixed(1)}%</td>
                     <td class={r.strategy_pnl_pct >= 0 ? 'st-ok' : 'st-bad'}>{r.strategy_pnl_pct >= 0 ? '+' : ''}{r.strategy_pnl_pct.toFixed(1)}%</td>
                     <td>{r.buy_hold_pnl_pct >= 0 ? '+' : ''}{r.buy_hold_pnl_pct.toFixed(1)}%</td>
                     <td>{r.backtest_start_date}</td>
-                    <td>{r.last_event_date} ({r.last_event_action})</td>
+                    <td>{r.last_event_date} ({r.last_event_action === 'BUY_ENTRY' ? 'BUY' : r.last_event_action === 'SELL_EXIT' ? 'SELL' : r.last_event_action})</td>
                   </tr>
                 {/each}
               </tbody>
