@@ -1,29 +1,23 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import {
+    createShannonKellyChart,
+    type ShannonKellyChartHandle,
+  } from '../../lib/shannon_kelly_chart';
+  import {
+    deleteShannonKellyPair,
     fetchShannonKellyAnalysis,
-    type ShannonKellyPresetResult,
+    fetchShannonKellyLeaderboard,
+    fetchShannonKellyPairs,
+    upsertShannonKellyPair,
+    type ShannonKellyLeaderboardResponse,
+    type ShannonKellyPairRegistry,
     type ShannonKellyResponse,
   } from '../../lib/shannon_kelly_api';
 
-  const PAIR_CANDIDATES = [
-    'BNBUSDT',
-    'NVDA',
-    'AMD',
-    'LLY',
-    'AXON',
-    'BTCUSDT',
-    'TQQQ',
-    'SOXL',
-    'GLD',
-    'NFLX',
-    'PWR',
-    'COST',
-    'ORLY',
-    'SOLUSDT',
-  ];
+  const PREF_KEY = 'ea_shannon_kelly_prefs_v1';
 
-  const START_PRESETS = [
+  const RUN_PRESETS = [
     { label: '2018-01-02 (Full 2018+)', value: '2018-01-02' },
     { label: '2020-02-19 (COVID Peak)', value: '2020-02-19' },
     { label: '2021-11-08 (2021 Top)', value: '2021-11-08' },
@@ -34,25 +28,99 @@
 
   let assetA = 'TSM';
   let assetB = 'BNBUSDT';
-  let customAssetB = '';
-  let startDate = '2018-01-02';
+  let dataStartDate = '';
+  let runStartDate = '2018-01-02';
   let logScale = true;
-  let loading = false;
-  let errorMsg: string | null = null;
-  let data: ShannonKellyResponse | null = null;
-  let hoverIdx: number | null = null;
 
-  async function loadData() {
+  let registry: ShannonKellyPairRegistry | null = null;
+  let leaderboard: ShannonKellyLeaderboardResponse | null = null;
+  let data: ShannonKellyResponse | null = null;
+
+  let loading = false;
+  let lbLoading = false;
+  let errorMsg: string | null = null;
+
+  // Add persistent pair form
+  let newAssetB = '';
+  let newSector = '';
+  let newNotes = '';
+  let newPre2018 = true;
+
+  let chartContainer: HTMLElement | null = null;
+  let chartHandle: ShannonKellyChartHandle | null = null;
+  let resizeObserver: ResizeObserver | null = null;
+
+  function savePrefs() {
+    try {
+      localStorage.setItem(
+        PREF_KEY,
+        JSON.stringify({ assetA, assetB, dataStartDate, runStartDate, logScale })
+      );
+    } catch {}
+  }
+
+  function loadPrefs() {
+    try {
+      const raw = localStorage.getItem(PREF_KEY);
+      if (!raw) return;
+      const p = JSON.parse(raw);
+      if (p?.assetA) assetA = String(p.assetA);
+      if (p?.assetB) assetB = String(p.assetB);
+      if (typeof p?.dataStartDate === 'string') dataStartDate = p.dataStartDate;
+      if (typeof p?.runStartDate === 'string' && p.runStartDate) runStartDate = p.runStartDate;
+      if (typeof p?.logScale === 'boolean') logScale = p.logScale;
+    } catch {}
+  }
+
+  function validateDates(): string | null {
+    const earliest = data?.earliest_available_date;
+    const latest = data?.latest_available_date;
+    if (dataStartDate && earliest && dataStartDate < earliest) {
+      return `Sanity check failed: Data From (${dataStartDate}) is earlier than earliest overlapping bar (${earliest}).`;
+    }
+    if (dataStartDate && runStartDate && runStartDate < dataStartDate) {
+      return `Sanity check failed: Run From (${runStartDate}) cannot be earlier than Data From (${dataStartDate}).`;
+    }
+    if (runStartDate && latest && runStartDate > latest) {
+      return `Sanity check failed: Run From (${runStartDate}) exceeds latest available bar (${latest}).`;
+    }
+    return null;
+  }
+
+  function ensureChart() {
+    if (chartContainer && !chartHandle) {
+      chartHandle = createShannonKellyChart(chartContainer);
+      resizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const { width, height } = entry.contentRect;
+          if (width > 0 && height > 0) chartHandle?.resize(width, height);
+        }
+      });
+      resizeObserver.observe(chartContainer);
+    }
+  }
+
+  async function loadAnalysis() {
+    const err = validateDates();
+    if (err) {
+      errorMsg = err;
+      return;
+    }
     loading = true;
     errorMsg = null;
-    hoverIdx = null;
+    savePrefs();
     try {
-      const targetB = (customAssetB.trim() || assetB).toUpperCase();
       data = await fetchShannonKellyAnalysis({
         assetA: assetA.trim().toUpperCase(),
-        assetB: targetB,
-        startDate,
+        assetB: assetB.trim().toUpperCase(),
+        dataStart: dataStartDate || undefined,
+        runStart: runStartDate || '2018-01-02',
       });
+      await tick();
+      ensureChart();
+      if (data && chartHandle) {
+        chartHandle.update(data, logScale);
+      }
     } catch (e: unknown) {
       errorMsg = e instanceof Error ? e.message : String(e);
     } finally {
@@ -60,53 +128,87 @@
     }
   }
 
-  onMount(loadData);
+  async function loadLeaderboard() {
+    lbLoading = true;
+    try {
+      leaderboard = await fetchShannonKellyLeaderboard({
+        dataStart: dataStartDate || undefined,
+        runStart: runStartDate || '2018-01-02',
+      });
+    } catch {
+      // Keep previous leaderboard on transient error
+    } finally {
+      lbLoading = false;
+    }
+  }
+
+  async function refreshAll() {
+    await Promise.all([loadAnalysis(), loadLeaderboard()]);
+  }
+
+  async function handleAddPair() {
+    const symB = newAssetB.trim().toUpperCase();
+    if (!symB) return;
+    errorMsg = null;
+    try {
+      const res = await upsertShannonKellyPair({
+        asset_a: assetA.trim().toUpperCase(),
+        asset_b: symB,
+        sector_b: newSector.trim() || 'Custom',
+        notes: newNotes.trim() || 'Added via UI',
+        pre_2018: newPre2018,
+      });
+      registry = res.registry;
+      assetB = symB;
+      newAssetB = '';
+      newSector = '';
+      newNotes = '';
+      await refreshAll();
+    } catch (e: unknown) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  async function handleDeletePair(a: string, b: string) {
+    try {
+      const res = await deleteShannonKellyPair(a, b);
+      registry = res.registry;
+      await loadLeaderboard();
+    } catch (e: unknown) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  function selectPair(a: string, b: string) {
+    assetA = a;
+    assetB = b;
+    loadAnalysis();
+  }
+
+  function toggleScale() {
+    logScale = !logScale;
+    savePrefs();
+    chartHandle?.setScaleMode(logScale);
+  }
+
+  onMount(async () => {
+    loadPrefs();
+    try {
+      registry = await fetchShannonKellyPairs();
+    } catch {}
+    await refreshAll();
+  });
+
+  onDestroy(() => {
+    resizeObserver?.disconnect();
+    chartHandle?.destroy();
+  });
 
   function fmtPct(v: number, digits = 2): string {
     return `${v >= 0 ? '+' : ''}${v.toFixed(digits)}%`;
   }
 
-  function buildPaths(
-    low: ShannonKellyPresetResult,
-    hi: ShannonKellyPresetResult,
-    useLog: boolean
-  ) {
-    const w = 900;
-    const h = 240;
-    const padX = 44;
-    const padY = 18;
-    const n = Math.min(low.series.length, hi.series.length);
-    if (n < 2) return { lowPath: '', hiPath: '', yOne: h / 2, minVal: 1, maxVal: 1, w, h };
-
-    const valsLow = low.series.slice(0, n).map((p) => (useLog ? Math.log10(Math.max(p.equity, 0.05)) : p.equity));
-    const valsHi = hi.series.slice(0, n).map((p) => (useLog ? Math.log10(Math.max(p.equity, 0.05)) : p.equity));
-    const baseVal = useLog ? 0 : 1;
-
-    let minV = Math.min(baseVal, ...valsLow, ...valsHi);
-    let maxV = Math.max(baseVal, ...valsLow, ...valsHi);
-    if (Math.abs(maxV - minV) < 1e-6) {
-      maxV += 0.1;
-      minV -= 0.1;
-    }
-
-    const toX = (i: number) => padX + (i / (n - 1)) * (w - padX * 1.3);
-    const toY = (v: number) => padY + (1 - (v - minV) / (maxV - minV)) * (h - padY * 2);
-
-    const lowPath = valsLow.map((v, i) => `${i === 0 ? 'M' : 'L'}${toX(i).toFixed(1)},${toY(v).toFixed(1)}`).join(' ');
-    const hiPath = valsHi.map((v, i) => `${i === 0 ? 'M' : 'L'}${toX(i).toFixed(1)},${toY(v).toFixed(1)}`).join(' ');
-
-    return {
-      lowPath,
-      hiPath,
-      yOne: toY(baseVal),
-      minVal: useLog ? Math.pow(10, minV) : minV,
-      maxVal: useLog ? Math.pow(10, maxV) : maxV,
-      w,
-      h,
-    };
-  }
-
-  $: chart = data ? buildPaths(data.low_dd, data.high_cagr, logScale) : null;
+  $: pairOptions = registry?.pairs.map((p) => p.asset_b) ?? ['BNBUSDT', 'LLY', 'PWR', 'AMD', 'AXON', 'GLD'];
   $: recentEvents = data
     ? [
         ...data.low_dd.series
@@ -114,7 +216,7 @@
           .map((p) => ({ preset: 'LOW-DD', ...p })),
         ...data.high_cagr.series
           .filter((p) => p.event)
-          .map((p) => ({ preset: 'SHANNON 40/40/20', ...p })),
+          .map((p) => ({ preset: '40/40/20', ...p })),
       ]
         .sort((a, b) => b.date.localeCompare(a.date))
         .slice(0, 20)
@@ -126,7 +228,10 @@
     <div>
       <h2 class="sk-title">Shannon's Demon &amp; Macro-Shield Portfolio</h2>
       <p class="sk-subtitle">
-        Strictly causal (&le; t-1) | 0.4% buy &amp; sell fee | No min trades/month | 100% Cash escape enabled
+        Strictly causal (&le; t-1) | 0.4% buy &amp; sell fee | 100% Cash escape | Persistent pair registry
+        {#if data}
+          | Window: {data.earliest_available_date} &rarr; {data.latest_available_date}
+        {/if}
       </p>
     </div>
 
@@ -138,35 +243,56 @@
 
       <label class="sk-field">
         <span>Asset X</span>
-        <select bind:value={assetB} on:change={() => { customAssetB = ''; loadData(); }} class="sk-select">
-          {#each PAIR_CANDIDATES as sym}
+        <select bind:value={assetB} on:change={loadAnalysis} class="sk-select">
+          {#each pairOptions as sym}
             <option value={sym}>{sym}</option>
           {/each}
+          {#if !pairOptions.includes(assetB)}
+            <option value={assetB}>{assetB}</option>
+          {/if}
         </select>
       </label>
 
       <label class="sk-field">
-        <span>Custom X</span>
+        <span>Data From</span>
         <input
-          type="text"
-          placeholder="e.g. CEG"
-          bind:value={customAssetB}
-          on:keydown={(e) => e.key === 'Enter' && loadData()}
-          class="sk-input sm"
+          type="date"
+          bind:value={dataStartDate}
+          min={data?.earliest_available_date}
+          max={data?.latest_available_date}
+          class="sk-input"
         />
       </label>
 
       <label class="sk-field">
-        <span>Start</span>
-        <select bind:value={startDate} on:change={loadData} class="sk-select">
-          {#each START_PRESETS as sp}
-            <option value={sp.value}>{sp.label}</option>
+        <span>Run From</span>
+        <input
+          type="date"
+          bind:value={runStartDate}
+          min={dataStartDate || data?.earliest_available_date}
+          max={data?.latest_available_date}
+          class="sk-input"
+        />
+      </label>
+
+      <label class="sk-field">
+        <span>Stress Preset</span>
+        <select
+          value={runStartDate}
+          on:change={(e) => {
+            runStartDate = e.currentTarget.value;
+            refreshAll();
+          }}
+          class="sk-select"
+        >
+          {#each RUN_PRESETS as rp}
+            <option value={rp.value}>{rp.label}</option>
           {/each}
         </select>
       </label>
 
-      <button class="sk-btn" on:click={loadData} disabled={loading}>
-        {loading ? 'RUNNING...' : 'RUN'}
+      <button class="sk-btn" on:click={refreshAll} disabled={loading}>
+        {loading ? 'RUNNING...' : 'APPLY'}
       </button>
     </div>
   </div>
@@ -233,7 +359,7 @@
           </div>
 
           <div class="weights-bar">
-            <span>Current Target Weights:</span>
+            <span>Target Weights:</span>
             <strong>{card.item.asset_a} {(card.item.current_w_a * 100).toFixed(1)}%</strong>
             <strong>{card.item.asset_b} {(card.item.current_w_b * 100).toFixed(1)}%</strong>
             <strong>CASH {(card.item.current_w_cash * 100).toFixed(1)}%</strong>
@@ -242,31 +368,24 @@
       {/each}
     </div>
 
-    <!-- Equity Curve Comparison -->
-    {#if chart}
-      <div class="chart-box">
-        <div class="chart-head">
-          <span>Equity Curve ({data.start_date} &rarr; {data.end_date})</span>
-          <div class="chart-legend">
-            <span class="lg cyan">&mdash; Low-DD Macro Shield</span>
-            <span class="lg amber">&mdash; High-CAGR Shannon 40/40/20</span>
-            <button class="scale-btn" on:click={() => (logScale = !logScale)}>
-              Scale: {logScale ? 'LOG' : 'LINEAR'}
-            </button>
-          </div>
+    <!-- Interactive Lightweight-Charts Equity Curve -->
+    <div class="chart-box">
+      <div class="chart-head">
+        <span>
+          Equity Curve: {data.asset_a} + {data.asset_b} + Cash ({data.start_date} &rarr; {data.end_date})
+        </span>
+        <div class="chart-legend">
+          <span class="lg cyan">&mdash; Low-DD Macro Shield</span>
+          <span class="lg amber">&mdash; High-CAGR Shannon 40/40/20</span>
+          <button class="scale-btn" on:click={toggleScale}>
+            Scale: {logScale ? 'LOG' : 'LINEAR'}
+          </button>
         </div>
-        <svg viewBox="0 0 {chart.w} {chart.h}" class="eq-svg">
-          <line x1="44" y1={chart.yOne} x2={chart.w - 15} y2={chart.yOne} stroke="#475569" stroke-dasharray="4 4" />
-          <text x="4" y={chart.yOne + 4} fill="#94a3b8" font-size="10">1.0x</text>
-          <text x="4" y="18" fill="#94a3b8" font-size="10">{chart.maxVal.toFixed(1)}x</text>
-          <text x="4" y={chart.h - 8} fill="#94a3b8" font-size="10">{chart.minVal.toFixed(2)}x</text>
-          <path d={chart.hiPath} fill="none" stroke="#f59e0b" stroke-width="1.8" />
-          <path d={chart.lowPath} fill="none" stroke="#22d3ee" stroke-width="2.0" />
-        </svg>
       </div>
-    {/if}
+      <div class="lw-chart" bind:this={chartContainer}></div>
+    </div>
 
-    <!-- 6-Bad-Start Stress Matrix -->
+    <!-- 6-Bad-Start Stress Matrix & Rebalance Events -->
     <div class="tables-grid">
       <div class="panel">
         <div class="panel-title">6-Worst-Start Stress Test (2018&ndash;2026)</div>
@@ -278,11 +397,11 @@
                 <th>Low-DD CAGR</th>
                 <th>Low-DD Sh</th>
                 <th>Low-DD MDD</th>
-                <th>Low-DD CapUW</th>
+                <th>Low-DD UW</th>
                 <th>40/40/20 CAGR</th>
                 <th>40/40/20 Sh</th>
                 <th>40/40/20 MDD</th>
-                <th>40/40/20 CapUW</th>
+                <th>40/40/20 UW</th>
               </tr>
             </thead>
             <tbody>
@@ -336,6 +455,82 @@
       </div>
     </div>
   {/if}
+
+  <!-- Persistent Pair Registry & Leaderboard -->
+  <div class="panel">
+    <div class="panel-head-row">
+      <div class="panel-title">
+        Persistent Complementary Pair Leaderboard ({leaderboard?.rows.length ?? 0} Pairs | Run From {runStartDate})
+      </div>
+      <div class="add-pair-form">
+        <input type="text" placeholder="Symbol X (e.g. CEG)" bind:value={newAssetB} class="sk-input sm" />
+        <input type="text" placeholder="Sector" bind:value={newSector} class="sk-input sm" />
+        <input type="text" placeholder="Notes" bind:value={newNotes} class="sk-input" />
+        <label class="chk-lbl">
+          <input type="checkbox" bind:checked={newPre2018} />
+          <span>Pre-2018</span>
+        </label>
+        <button class="sk-btn" on:click={handleAddPair}>+ PERSIST &amp; SUBSCRIBE</button>
+      </div>
+    </div>
+
+    {#if lbLoading}
+      <div class="muted-note">Computing persistent pair leaderboard...</div>
+    {:else if leaderboard}
+      <div class="table-wrap">
+        <table class="sk-table tabular-nums">
+          <thead>
+            <tr>
+              <th>Pair</th>
+              <th>Sector</th>
+              <th>Pre-2018</th>
+              <th>Window</th>
+              <th>Low-DD CAGR</th>
+              <th>Low-DD Sh</th>
+              <th>Low-DD MDD</th>
+              <th>Low-DD UW</th>
+              <th>40/40/20 CAGR</th>
+              <th>40/40/20 Sh</th>
+              <th>40/40/20 MDD</th>
+              <th>Signal</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each leaderboard.rows as r}
+              <tr
+                class="clickable-row"
+                class:selected-row={r.asset_a === assetA && r.asset_b === assetB}
+                on:click={() => selectPair(r.asset_a, r.asset_b)}
+              >
+                <td><strong>{r.asset_a} + {r.asset_b}</strong></td>
+                <td>{r.sector_b}</td>
+                <td>{r.pre_2018 ? 'YES' : 'NO'}</td>
+                <td>{r.start_date}</td>
+                <td class:pos={r.low_dd_cagr_pct >= 0} class:neg={r.low_dd_cagr_pct < 0}>{fmtPct(r.low_dd_cagr_pct)}</td>
+                <td>{r.low_dd_sharpe.toFixed(2)}</td>
+                <td class="neg">{fmtPct(r.low_dd_max_dd_pct)}</td>
+                <td>{r.low_dd_cap_uw_days}d</td>
+                <td class:pos={r.high_cagr_pct >= 0} class:neg={r.high_cagr_pct < 0}>{fmtPct(r.high_cagr_pct)}</td>
+                <td>{r.high_sharpe.toFixed(2)}</td>
+                <td class="neg">{fmtPct(r.high_max_dd_pct)}</td>
+                <td>{r.low_dd_signal}</td>
+                <td>
+                  <button
+                    class="del-btn"
+                    on:click|stopPropagation={() => handleDeletePair(r.asset_a, r.asset_b)}
+                    title="Remove persisted pair"
+                  >
+                    &times;
+                  </button>
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
+  </div>
 </div>
 
 <style>
@@ -370,7 +565,7 @@
     padding: 6px 8px;
     font-size: 12px;
   }
-  .sk-input.sm { width: 88px; }
+  .sk-input.sm { width: 92px; }
   .sk-btn {
     background: #0284c7;
     color: #fff;
@@ -458,14 +653,24 @@
   .lg.cyan { color: #22d3ee; }
   .lg.amber { color: #f59e0b; }
   .scale-btn { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; border-radius: 4px; padding: 2px 8px; font-size: 11px; cursor: pointer; }
-  .eq-svg { width: 100%; height: 220px; display: block; }
+  .lw-chart { width: 100%; height: 290px; }
   .tables-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; }
   .panel-title { font-size: 13px; font-weight: 700; margin-bottom: 8px; color: #f8fafc; }
+  .panel-head-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .add-pair-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .chk-lbl { display: flex; align-items: center; gap: 4px; font-size: 11px; color: #cbd5e1; }
   .table-wrap { overflow-x: auto; }
   .sk-table { width: 100%; border-collapse: collapse; font-size: 11px; }
   .sk-table th, .sk-table td { padding: 6px 8px; border-bottom: 1px solid #1e293b; text-align: right; white-space: nowrap; }
-  .sk-table th:first-child, .sk-table td:first-child { text-align: left; }
+  .sk-table th:first-child, .sk-table td:first-child,
+  .sk-table th:nth-child(2), .sk-table td:nth-child(2) { text-align: left; }
   .sk-table th { color: #94a3b8; font-weight: 600; }
+  .clickable-row { cursor: pointer; }
+  .clickable-row:hover { background: rgba(56, 189, 248, 0.08); }
+  .selected-row { background: rgba(34, 211, 238, 0.14); }
+  .del-btn { background: transparent; border: 1px solid #334155; color: #94a3b8; border-radius: 4px; padding: 1px 6px; cursor: pointer; }
+  .del-btn:hover { color: #f87171; border-color: #f87171; }
+  .muted-note { font-size: 12px; color: #94a3b8; padding: 8px 0; }
   .pos { color: #34d399; }
   .neg { color: #f87171; }
 </style>

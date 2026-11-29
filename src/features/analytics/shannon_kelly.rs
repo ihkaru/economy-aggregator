@@ -93,6 +93,10 @@ pub struct ShannonKellyResponse {
     pub asset_b: String,
     pub start_date: String,
     pub end_date: String,
+    pub earliest_available_date: String,
+    pub latest_available_date: String,
+    pub data_start_date: Option<String>,
+    pub run_start_date: String,
     pub fee_rate_pct: f64,
     pub low_dd: ShannonKellyPresetResult,
     pub high_cagr: ShannonKellyPresetResult,
@@ -522,7 +526,8 @@ fn compute_stats(
 pub fn evaluate_shannon_kelly(
     asset_a: &str,
     asset_b: &str,
-    start_date: NaiveDate,
+    data_start: Option<NaiveDate>,
+    run_start: NaiveDate,
     series_a: &[PricePoint],
     series_b: &[PricePoint],
     move_s: &[PricePoint],
@@ -531,10 +536,36 @@ pub fn evaluate_shannon_kelly(
     lqd_s: &[PricePoint],
     tnx_s: &[PricePoint],
 ) -> Result<ShannonKellyResponse, String> {
-    let (dates, pa, pb) = align_assets(series_a, series_b);
+    let (raw_dates, _, _) = align_assets(series_a, series_b);
+    if raw_dates.is_empty() {
+        return Err(format!("No overlapping bars for {} + {}.", asset_a, asset_b));
+    }
+    let earliest_avail = raw_dates.first().unwrap().format("%Y-%m-%d").to_string();
+    let latest_avail = raw_dates.last().unwrap().format("%Y-%m-%d").to_string();
+
+    if let Some(ds) = data_start {
+        if run_start < ds {
+            return Err(format!(
+                "Run From ({}) cannot be earlier than Data From ({}).",
+                run_start, ds
+            ));
+        }
+    }
+
+    let filt_a: Vec<PricePoint>;
+    let filt_b: Vec<PricePoint>;
+    let (sa_slice, sb_slice) = if let Some(ds) = data_start {
+        filt_a = series_a.iter().filter(|p| p.date >= ds).cloned().collect();
+        filt_b = series_b.iter().filter(|p| p.date >= ds).cloned().collect();
+        (&filt_a[..], &filt_b[..])
+    } else {
+        (series_a, series_b)
+    };
+
+    let (dates, pa, pb) = align_assets(sa_slice, sb_slice);
     if dates.len() < 120 {
         return Err(format!(
-            "Insufficient overlapping bars for {} + {} ({} bars).",
+            "Insufficient overlapping bars for {} + {} ({} bars, need >= 120 for warmup).",
             asset_a,
             asset_b,
             dates.len()
@@ -543,10 +574,10 @@ pub fn evaluate_shannon_kelly(
     let macro_pts = compute_causal_macro(&dates, move_s, shy_s, hyg_s, lqd_s, tnx_s);
 
     let (low_row, low_series, lwa, lwb, lwc, lsig, lstress) =
-        simulate_low_dd_window(&dates, &pa, &pb, &macro_pts, start_date, true)
+        simulate_low_dd_window(&dates, &pa, &pb, &macro_pts, run_start, true)
             .ok_or_else(|| "Low-DD simulation window too short".to_string())?;
     let (hi_row, hi_series, hwa, hwb, hwc, hsig, hstress) =
-        simulate_high_cagr_window(&dates, &pa, &pb, &macro_pts, start_date, true)
+        simulate_high_cagr_window(&dates, &pa, &pb, &macro_pts, run_start, true)
             .ok_or_else(|| "High-CAGR simulation window too short".to_string())?;
 
     let mut low_stress = Vec::new();
@@ -579,6 +610,10 @@ pub fn evaluate_shannon_kelly(
         asset_b: asset_b.to_string(),
         start_date: start_str.clone(),
         end_date: end_str.clone(),
+        earliest_available_date: earliest_avail,
+        latest_available_date: latest_avail,
+        data_start_date: data_start.map(|d| d.format("%Y-%m-%d").to_string()),
+        run_start_date: run_start.format("%Y-%m-%d").to_string(),
         fee_rate_pct: FEE_RATE * 100.0,
         low_dd: ShannonKellyPresetResult {
             preset_id: "low_dd_macro_shield".to_string(),
@@ -660,6 +695,7 @@ mod tests {
         let res1 = evaluate_shannon_kelly(
             "TSM",
             "BNBUSDT",
+            None,
             run_start,
             &a1,
             &b1,
@@ -677,6 +713,7 @@ mod tests {
         let res2 = evaluate_shannon_kelly(
             "TSM",
             "BNBUSDT",
+            None,
             run_start,
             &a2,
             &b1,

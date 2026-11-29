@@ -16,6 +16,7 @@ pub mod prediction_types;
 pub mod series_catalog;
 pub mod subscription;
 pub mod supply_chain;
+pub mod shannon_kelly_pairs;
 pub mod types;
 
 pub use atlas_types::*;
