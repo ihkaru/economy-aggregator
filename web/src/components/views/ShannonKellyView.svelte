@@ -15,23 +15,23 @@
     type ShannonKellyResponse,
   } from '../../lib/shannon_kelly_api';
 
-  const PREF_KEY = 'ea_shannon_kelly_prefs_v1';
+  const PREF_KEY = 'ea_shannon_kelly_prefs_v2';
 
   const RUN_PRESETS = [
-    { label: '2018-01-02 (Full 2018+)', value: '2018-01-02' },
-    { label: '2020-02-19 (COVID Peak)', value: '2020-02-19' },
-    { label: '2021-11-08 (2021 Top)', value: '2021-11-08' },
-    { label: '2022-01-03 (2022 Bear)', value: '2022-01-03' },
-    { label: '2024-07-10 (Semi Pullback)', value: '2024-07-10' },
-    { label: '2025-02-19 (Tariff Shock)', value: '2025-02-19' },
+    { label: 'Full 2018+', value: '2018-01-02' },
+    { label: 'COVID 2020', value: '2020-02-19' },
+    { label: 'Top 2021', value: '2021-11-08' },
+    { label: 'Bear 2022', value: '2022-01-03' },
+    { label: 'Semi 2024', value: '2024-07-10' },
+    { label: 'Tariff 2025', value: '2025-02-19' },
   ];
 
   let assetA = 'TSM';
   let assetB = 'BNBUSDT';
   let dataStartDate = '';
   let runStartDate = '2018-01-02';
+  let activeMode: 'BALANCED' | 'GROWTH' = 'GROWTH';
   let logScale = true;
-  let signalFilter: 'ALL' | 'BALANCED' | 'GROWTH' = 'ALL';
 
   let registry: ShannonKellyPairRegistry | null = null;
   let leaderboard: ShannonKellyLeaderboardResponse | null = null;
@@ -54,7 +54,7 @@
     try {
       localStorage.setItem(
         PREF_KEY,
-        JSON.stringify({ assetA, assetB, dataStartDate, runStartDate, logScale })
+        JSON.stringify({ assetA, assetB, dataStartDate, runStartDate, activeMode, logScale })
       );
     } catch {}
   }
@@ -68,6 +68,7 @@
       if (p?.assetB) assetB = String(p.assetB);
       if (typeof p?.dataStartDate === 'string') dataStartDate = p.dataStartDate;
       if (typeof p?.runStartDate === 'string' && p.runStartDate) runStartDate = p.runStartDate;
+      if (p?.activeMode === 'BALANCED' || p?.activeMode === 'GROWTH') activeMode = p.activeMode;
       if (typeof p?.logScale === 'boolean') logScale = p.logScale;
     } catch {}
   }
@@ -76,13 +77,13 @@
     const earliest = data?.earliest_available_date;
     const latest = data?.latest_available_date;
     if (dataStartDate && earliest && dataStartDate < earliest) {
-      return `Data From (${dataStartDate}) is earlier than earliest overlapping bar (${earliest}).`;
+      return `Data From (${dataStartDate}) lebih awal dari bar tersedia (${earliest}).`;
     }
     if (dataStartDate && runStartDate && runStartDate < dataStartDate) {
-      return `Run From (${runStartDate}) cannot be earlier than Data From (${dataStartDate}).`;
+      return `Run From (${runStartDate}) tidak boleh lebih awal dari Data From (${dataStartDate}).`;
     }
     if (runStartDate && latest && runStartDate > latest) {
-      return `Run From (${runStartDate}) exceeds latest available bar (${latest}).`;
+      return `Run From (${runStartDate}) melewati tanggal data terbaru (${latest}).`;
     }
     return null;
   }
@@ -190,9 +191,9 @@
     chartHandle?.setScaleMode(logScale);
   }
 
-  function signalTone(sig: string): string {
-    if (sig.includes('SHIELD') || sig.includes('FLAT') || sig.includes('EXIT')) return 'cash';
-    if (sig.includes('DUAL') || sig.includes('ENTER')) return 'active';
+  function actionTone(txt: string): string {
+    if (txt.includes('SELL') || txt.includes('CASH') || txt.includes('SHIELD') || txt.includes('EXIT')) return 'cash';
+    if (txt.includes('BUY') || txt.includes('ENTER') || txt.includes('HOLD POSITION') || txt.includes('DUAL')) return 'active';
     return 'partial';
   }
 
@@ -214,54 +215,69 @@
   }
 
   $: pairOptions = registry?.pairs.map((p) => p.asset_b) ?? ['BNBUSDT', 'LLY', 'PWR', 'AMD', 'AXON', 'GLD'];
-  $: historicalSignals = data
-    ? [
-        ...data.low_dd.series
-          .filter((p) => p.event)
-          .map((p) => ({ preset: 'BALANCED', label: 'Balanced 30/30', ...p })),
-        ...data.high_cagr.series
-          .filter((p) => p.event)
-          .map((p) => ({ preset: 'GROWTH', label: 'Growth 40/40', ...p })),
-      ]
-        .filter((ev) => signalFilter === 'ALL' || ev.preset === signalFilter)
-        .sort((a, b) => b.date.localeCompare(a.date))
+  $: activePreset = data ? (activeMode === 'BALANCED' ? data.low_dd : data.high_cagr) : null;
+  $: otherPreset = data ? (activeMode === 'BALANCED' ? data.high_cagr : data.low_dd) : null;
+  $: activeSignals = activePreset
+    ? activePreset.series
+        .filter((p) => p.event)
+        .slice()
+        .reverse()
         .slice(0, 60)
     : [];
 </script>
 
 <div class="sk-root">
-  <!-- Header & Window Controls -->
-  <div class="sk-header">
-    <div>
-      <h2 class="sk-title">Shannon &amp; Macro-Shield Signals ({assetA} + {assetB})</h2>
-      <p class="sk-subtitle">
-        Strictly causal (&le; t-1) | 0.4% fee | Dynamic Cash + Macro Shield
-        {#if data}
-          | Data: {data.earliest_available_date} &rarr; {data.latest_available_date}
-        {/if}
-      </p>
+  <!-- 1. PAIR & STRATEGY BAR -->
+  <div class="top-bar">
+    <div class="pair-select-group">
+      <div class="brand-title">
+        <h2>Shannon &amp; Macro-Shield Execution</h2>
+        <span class="sub-rule">Causal &le; t-1 &middot; Fee 0.4% beli/jual &middot; SMA50 (+2%/-3%) &middot; Macro Shield &ge;2/4</span>
+      </div>
+      <div class="pair-inputs">
+        <label class="sk-field">
+          <span>Core</span>
+          <input type="text" bind:value={assetA} class="sk-input sm" />
+        </label>
+        <label class="sk-field">
+          <span>Asset X</span>
+          <select bind:value={assetB} on:change={loadAnalysis} class="sk-select">
+            {#each pairOptions as sym}
+              <option value={sym}>{sym}</option>
+            {/each}
+            {#if !pairOptions.includes(assetB)}
+              <option value={assetB}>{assetB}</option>
+            {/if}
+          </select>
+        </label>
+      </div>
     </div>
 
-    <div class="sk-controls">
-      <label class="sk-field">
-        <span>Core</span>
-        <input type="text" bind:value={assetA} class="sk-input sm" />
-      </label>
+    <div class="mode-switch">
+      <button
+        class="mode-btn cyan"
+        class:active={activeMode === 'BALANCED'}
+        on:click={() => { activeMode = 'BALANCED'; savePrefs(); }}
+      >
+        <strong>Balanced (30/30)</strong>
+        <span>Single 35% &middot; MaxDD rendah</span>
+      </button>
+      <button
+        class="mode-btn amber"
+        class:active={activeMode === 'GROWTH'}
+        on:click={() => { activeMode = 'GROWTH'; savePrefs(); }}
+      >
+        <strong>Growth (40/40)</strong>
+        <span>Single 45% &middot; Potensi CAGR tinggi</span>
+      </button>
+    </div>
+  </div>
 
+  <!-- 2. BACKTEST WINDOW BAR (Data From & Run From) -->
+  <div class="window-bar">
+    <div class="window-fields">
       <label class="sk-field">
-        <span>Asset X</span>
-        <select bind:value={assetB} on:change={loadAnalysis} class="sk-select">
-          {#each pairOptions as sym}
-            <option value={sym}>{sym}</option>
-          {/each}
-          {#if !pairOptions.includes(assetB)}
-            <option value={assetB}>{assetB}</option>
-          {/if}
-        </select>
-      </label>
-
-      <label class="sk-field">
-        <span>Data From</span>
+        <span>Data From (Awal Data &amp; Warmup)</span>
         <input
           type="date"
           bind:value={dataStartDate}
@@ -270,9 +286,8 @@
           class="sk-input"
         />
       </label>
-
       <label class="sk-field">
-        <span>Run From</span>
+        <span>Run From (Mulai Simulasi Modal 1.0x)</span>
         <input
           type="date"
           bind:value={runStartDate}
@@ -281,26 +296,22 @@
           class="sk-input"
         />
       </label>
-
-      <label class="sk-field">
-        <span>Stress Preset</span>
-        <select
-          value={runStartDate}
-          on:change={(e) => {
-            runStartDate = e.currentTarget.value;
-            refreshAll();
-          }}
-          class="sk-select"
-        >
-          {#each RUN_PRESETS as rp}
-            <option value={rp.value}>{rp.label}</option>
-          {/each}
-        </select>
-      </label>
-
       <button class="sk-btn" on:click={refreshAll} disabled={loading}>
-        {loading ? 'LOADING...' : 'APPLY'}
+        {loading ? 'MENGHITUNG...' : 'TERAPKAN'}
       </button>
+    </div>
+
+    <div class="preset-chips">
+      <span class="chips-lbl">Uji Tanggal Buruk:</span>
+      {#each RUN_PRESETS as rp}
+        <button
+          class="chip-btn"
+          class:active={runStartDate === rp.value}
+          on:click={() => { runStartDate = rp.value; refreshAll(); }}
+        >
+          {rp.label}
+        </button>
+      {/each}
     </div>
   </div>
 
@@ -308,239 +319,253 @@
     <div class="sk-error">{errorMsg}</div>
   {/if}
 
-  {#if data}
-    <!-- 1. SINYAL TERBARU (Latest Actionable Signals + Macro Status) -->
-    <div class="macro-strip">
-      <span class="macro-badge" class:danger={data.macro_status.shield_active}>
-        MACRO SHIELD ({data.macro_status.as_of}): {data.macro_status.shield_active ? 'ACTIVE -> 100% CASH' : 'CLEAR'}
-        [{data.macro_status.stress_score}/4]
-      </span>
-      <span class="macro-chip" class:tripped={data.macro_status.move_high}>^MOVE &gt; 120</span>
-      <span class="macro-chip" class:tripped={data.macro_status.shy_weak}>SHY 63d &lt; -1.0%</span>
-      <span class="macro-chip" class:tripped={data.macro_status.hyg_lqd_weak}>HYG/LQD 21d &lt; -1.8%</span>
-      <span class="macro-chip" class:tripped={data.macro_status.tnx_shock}>^TNX 21d &gt; +0.50</span>
-    </div>
-
-    <div class="preset-grid">
-      {#each [
-        { item: data.low_dd, accent: 'cyan' },
-        { item: data.high_cagr, accent: 'amber' }
-      ] as card}
-        <div class="preset-card {card.accent}">
-          <div class="preset-top">
-            <div>
-              <div class="preset-name">{card.item.label}</div>
-              <div class="preset-desc">{card.item.description}</div>
-            </div>
-            <span class="signal-pill {signalTone(card.item.current_signal)}">
-              {card.item.current_signal}
-            </span>
-          </div>
-
-          <div class="alloc-strip tabular-nums">
-            <div class="alloc-item">
-              <span class="alloc-lbl">{card.item.asset_a}</span>
-              <span class="alloc-val">{(card.item.current_w_a * 100).toFixed(1)}%</span>
-            </div>
-            <div class="alloc-item">
-              <span class="alloc-lbl">{card.item.asset_b}</span>
-              <span class="alloc-val">{(card.item.current_w_b * 100).toFixed(1)}%</span>
-            </div>
-            <div class="alloc-item cash">
-              <span class="alloc-lbl">CASH</span>
-              <span class="alloc-val">{(card.item.current_w_cash * 100).toFixed(1)}%</span>
-            </div>
-          </div>
-
-          <div class="kpi-strip tabular-nums">
-            <div><span>CAGR</span><strong class:pos={card.item.cagr_pct >= 0} class:neg={card.item.cagr_pct < 0}>{fmtPct(card.item.cagr_pct)}</strong></div>
-            <div><span>Sharpe</span><strong>{card.item.sharpe.toFixed(2)}</strong></div>
-            <div><span>MaxDD</span><strong class="neg">{fmtPct(card.item.max_drawdown_pct)}</strong></div>
-            <div><span>CapUW</span><strong>{card.item.cap_underwater_days}d</strong></div>
-            <div><span>Equity</span><strong>{card.item.final_equity.toFixed(2)}x</strong></div>
-            <div><span>Trades</span><strong>{card.item.trades}</strong></div>
-          </div>
+  {#if data && activePreset}
+    <!-- 3. HERO: KEPUTUSAN HARI INI (BUY / SELL / HOLD) + POTENSI -->
+    <div class="hero-card">
+      <div class="hero-left">
+        <div class="hero-kicker">
+          KEPUTUSAN HARI INI ({data.latest_available_date}) &middot; {activePreset.label}
         </div>
-      {/each}
-    </div>
+        <div class="hero-action-row">
+          <span class="hero-action-badge {actionTone(activePreset.today_action)}">
+            {activePreset.today_action}
+          </span>
+          <span class="hero-regime">{activePreset.current_signal}</span>
+        </div>
+        {#if activePreset.last_event_date}
+          <div class="hero-last-ev">
+            Sinyal eksekusi terakhir: <strong>{activePreset.last_event_date}</strong> ({activePreset.last_event_label})
+          </div>
+        {/if}
 
-    <!-- 2. EQUITY CURVE WITH SIGNAL MARKERS -->
-    <div class="chart-box">
-      <div class="chart-head">
-        <span>
-          Equity Curve &amp; Signal Markers ({data.start_date} &rarr; {data.end_date})
-        </span>
-        <div class="chart-legend">
-          <span class="lg cyan">&mdash; Balanced 30/30</span>
-          <span class="lg amber">&mdash; Growth 40/40</span>
-          <button class="scale-btn" on:click={toggleScale}>
-            Scale: {logScale ? 'LOG' : 'LINEAR'}
-          </button>
+        <!-- Visual Stacked Allocation Bar -->
+        <div class="alloc-wrap">
+          <div class="alloc-bar">
+            {#if activePreset.current_w_a > 0.005}
+              <div class="seg a" style="width: {activePreset.current_w_a * 100}%"></div>
+            {/if}
+            {#if activePreset.current_w_b > 0.005}
+              <div class="seg b" style="width: {activePreset.current_w_b * 100}%"></div>
+            {/if}
+            {#if activePreset.current_w_cash > 0.005}
+              <div class="seg c" style="width: {activePreset.current_w_cash * 100}%"></div>
+            {/if}
+          </div>
+          <div class="alloc-legend tabular-nums">
+            <span class="dot a">{activePreset.asset_a}: <strong>{(activePreset.current_w_a * 100).toFixed(1)}%</strong></span>
+            <span class="dot b">{activePreset.asset_b}: <strong>{(activePreset.current_w_b * 100).toFixed(1)}%</strong></span>
+            <span class="dot c">CASH: <strong>{(activePreset.current_w_cash * 100).toFixed(1)}%</strong></span>
+          </div>
         </div>
       </div>
-      <div class="lw-chart" bind:this={chartContainer}></div>
+
+      <div class="hero-right">
+        <div class="kpi-grid tabular-nums">
+          <div class="kpi-box">
+            <span>Potensi Akhir</span>
+            <strong>{activePreset.final_equity.toFixed(2)}x</strong>
+          </div>
+          <div class="kpi-box">
+            <span>CAGR</span>
+            <strong class:pos={activePreset.cagr_pct >= 0} class:neg={activePreset.cagr_pct < 0}>
+              {fmtPct(activePreset.cagr_pct)}
+            </strong>
+          </div>
+          <div class="kpi-box">
+            <span>Sharpe</span>
+            <strong>{activePreset.sharpe.toFixed(2)}</strong>
+          </div>
+          <div class="kpi-box">
+            <span>Max Drawdown</span>
+            <strong class="neg">{fmtPct(activePreset.max_drawdown_pct)}</strong>
+          </div>
+          <div class="kpi-box">
+            <span>CapUW (&lt;1.0x)</span>
+            <strong>{activePreset.cap_underwater_days}d</strong>
+          </div>
+          <div class="kpi-box">
+            <span>Total Trade</span>
+            <strong>{activePreset.trades}</strong>
+          </div>
+        </div>
+
+        {#if otherPreset}
+          <div class="compare-note tabular-nums">
+            Pembanding ({otherPreset.label}): <strong>{otherPreset.final_equity.toFixed(2)}x</strong>
+            &middot; CAGR {fmtPct(otherPreset.cagr_pct)} &middot; Sharpe {otherPreset.sharpe.toFixed(2)} &middot; MDD {fmtPct(otherPreset.max_drawdown_pct)}
+          </div>
+        {/if}
+
+        <div class="macro-strip">
+          <span class="macro-badge" class:danger={data.macro_status.shield_active}>
+            MACRO SHIELD: {data.macro_status.shield_active ? 'AKTIF (100% CASH)' : 'AMAN'} [{data.macro_status.stress_score}/4]
+          </span>
+          <span class="macro-chip" class:tripped={data.macro_status.move_high}>^MOVE&gt;120</span>
+          <span class="macro-chip" class:tripped={data.macro_status.shy_weak}>SHY&lt;-1%</span>
+          <span class="macro-chip" class:tripped={data.macro_status.hyg_lqd_weak}>HYG/LQD&lt;-1.8%</span>
+          <span class="macro-chip" class:tripped={data.macro_status.tnx_shock}>^TNX&gt;+0.50</span>
+        </div>
+      </div>
     </div>
 
-    <!-- 3. RIWAYAT SINYAL TERDAHULU (Primary Signal History Table) -->
+    <!-- 4. CHART & RIWAYAT SINYAL TERDAHULU -->
+    <div class="main-split">
+      <div class="chart-box">
+        <div class="chart-head">
+          <span>Kurva Equity &amp; Penanda Sinyal ({data.start_date} &rarr; {data.end_date})</span>
+          <div class="chart-legend">
+            <span class="lg cyan">&mdash; Balanced 30/30</span>
+            <span class="lg amber">&mdash; Growth 40/40</span>
+            <button class="scale-btn" on:click={toggleScale}>
+              Scale: {logScale ? 'LOG' : 'LINEAR'}
+            </button>
+          </div>
+        </div>
+        <div class="lw-chart" bind:this={chartContainer}></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title" style="margin-bottom: 8px;">
+          Riwayat Sinyal Terdahulu &mdash; {activePreset.label} ({activeSignals.length} Aksi Terbaru)
+        </div>
+        <div class="table-wrap max-h">
+          <table class="sk-table tabular-nums">
+            <thead>
+              <tr>
+                <th>Tanggal</th>
+                <th>Sinyal / Aksi</th>
+                <th>{data.asset_a}</th>
+                <th>{data.asset_b}</th>
+                <th>CASH</th>
+                <th>Equity</th>
+                <th>Makro</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each activeSignals as ev}
+                <tr>
+                  <td>{ev.date}</td>
+                  <td><span class="ev-tag {actionTone(ev.event ?? '')}">{ev.event}</span></td>
+                  <td>{(ev.w_a * 100).toFixed(1)}%</td>
+                  <td>{(ev.w_b * 100).toFixed(1)}%</td>
+                  <td>{(ev.w_cash * 100).toFixed(1)}%</td>
+                  <td>{ev.equity.toFixed(2)}x</td>
+                  <td>{ev.macro_stress}/4</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- 5. SUMBER DATA (DATA PROVENANCE) -->
+    {#if data.data_sources && data.data_sources.length > 0}
+      <div class="panel">
+        <div class="panel-title" style="margin-bottom: 8px;">
+          Sumber Data yang Dimanfaatkan (Lakehouse Lokal, Strictly &le; t-1)
+        </div>
+        <div class="table-wrap">
+          <table class="sk-table tabular-nums">
+            <thead>
+              <tr>
+                <th>Simbol</th>
+                <th>Peran di Strategi</th>
+                <th>Sumber / Provider</th>
+                <th>Kelas Aset</th>
+                <th>Jumlah Bar</th>
+                <th>Rentang Data</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each data.data_sources as src}
+                <tr>
+                  <td><strong>{src.symbol}</strong></td>
+                  <td>{src.role}</td>
+                  <td>{src.provider}</td>
+                  <td>{src.asset_class}</td>
+                  <td>{src.bars}</td>
+                  <td>{src.first_date} &rarr; {src.last_date}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    {/if}
+
+    <!-- 6. UJI STRES & WATCHLIST PASANGAN PERSISTEN -->
     <div class="panel">
       <div class="panel-head-row">
         <div class="panel-title">
-          Riwayat Sinyal Terdahulu ({historicalSignals.length} Transisi Terbaru)
+          Watchlist Pasangan Persisten ({leaderboard?.rows.length ?? 0} Pasangan &middot; Klik untuk Simulasi)
         </div>
-        <div class="filter-pills">
-          <button class="fp-btn" class:active={signalFilter === 'ALL'} on:click={() => (signalFilter = 'ALL')}>ALL</button>
-          <button class="fp-btn" class:active={signalFilter === 'BALANCED'} on:click={() => (signalFilter = 'BALANCED')}>BALANCED 30/30</button>
-          <button class="fp-btn" class:active={signalFilter === 'GROWTH'} on:click={() => (signalFilter = 'GROWTH')}>GROWTH 40/40</button>
+        <div class="add-pair-form">
+          <input type="text" placeholder="Symbol X (e.g. LEU)" bind:value={newAssetB} class="sk-input sm" />
+          <input type="text" placeholder="Sector" bind:value={newSector} class="sk-input sm" />
+          <input type="text" placeholder="Notes" bind:value={newNotes} class="sk-input" />
+          <label class="chk-lbl">
+            <input type="checkbox" bind:checked={newPre2018} />
+            <span>Pre-2018</span>
+          </label>
+          <button class="sk-btn" on:click={handleAddPair}>+ SIMPAN &amp; SUBSCRIBE</button>
         </div>
       </div>
-      <div class="table-wrap max-h">
-        <table class="sk-table tabular-nums">
-          <thead>
-            <tr>
-              <th>Tanggal</th>
-              <th>Preset</th>
-              <th>Sinyal / Aksi</th>
-              <th>{data.asset_a}</th>
-              <th>{data.asset_b}</th>
-              <th>CASH</th>
-              <th>Equity</th>
-              <th>Macro</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each historicalSignals as ev}
-              <tr>
-                <td>{ev.date}</td>
-                <td>{ev.label}</td>
-                <td>
-                  <span class="ev-tag {signalTone(ev.event ?? '')}">{ev.event}</span>
-                </td>
-                <td>{(ev.w_a * 100).toFixed(1)}%</td>
-                <td>{(ev.w_b * 100).toFixed(1)}%</td>
-                <td>{(ev.w_cash * 100).toFixed(1)}%</td>
-                <td>{ev.equity.toFixed(2)}x</td>
-                <td>{ev.macro_stress}/4</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    </div>
 
-    <!-- 4. 6-BAD-START STRESS SUMMARY -->
-    <details class="panel">
-      <summary class="panel-title summary-toggle">
-        Uji Stres 6 Tanggal Masuk Terburuk (2018&ndash;2026)
-      </summary>
-      <div class="table-wrap" style="margin-top: 8px;">
-        <table class="sk-table tabular-nums">
-          <thead>
-            <tr>
-              <th>Start Date</th>
-              <th>Bal CAGR</th>
-              <th>Bal Sh</th>
-              <th>Bal MDD</th>
-              <th>Bal UW</th>
-              <th>Grw CAGR</th>
-              <th>Grw Sh</th>
-              <th>Grw MDD</th>
-              <th>Grw UW</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each data.low_dd.bad_start_stress as row, i}
-              {@const hi = data.high_cagr.bad_start_stress[i]}
+      {#if lbLoading}
+        <div class="muted-note">Menghitung perbandingan pasangan persisten...</div>
+      {:else if leaderboard}
+        <div class="table-wrap">
+          <table class="sk-table tabular-nums">
+            <thead>
               <tr>
-                <td>{row.start_date}</td>
-                <td class:pos={row.cagr_pct >= 0} class:neg={row.cagr_pct < 0}>{fmtPct(row.cagr_pct)}</td>
-                <td>{row.sharpe.toFixed(2)}</td>
-                <td class="neg">{fmtPct(row.max_drawdown_pct)}</td>
-                <td>{row.cap_underwater_days}d</td>
-                {#if hi}
-                  <td class:pos={hi.cagr_pct >= 0} class:neg={hi.cagr_pct < 0}>{fmtPct(hi.cagr_pct)}</td>
-                  <td>{hi.sharpe.toFixed(2)}</td>
-                  <td class="neg">{fmtPct(hi.max_drawdown_pct)}</td>
-                  <td>{hi.cap_underwater_days}d</td>
-                {/if}
+                <th>Pasangan</th>
+                <th>Sektor</th>
+                <th>Mulai</th>
+                <th>Bal CAGR</th>
+                <th>Bal Sh</th>
+                <th>Bal MDD</th>
+                <th>Grw CAGR</th>
+                <th>Grw Sh</th>
+                <th>Grw MDD</th>
+                <th>Sinyal Aktif</th>
+                <th></th>
               </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    </details>
+            </thead>
+            <tbody>
+              {#each leaderboard.rows as r}
+                <tr
+                  class="clickable-row"
+                  class:selected-row={r.asset_a === assetA && r.asset_b === assetB}
+                  on:click={() => selectPair(r.asset_a, r.asset_b)}
+                >
+                  <td><strong>{r.asset_a} + {r.asset_b}</strong></td>
+                  <td>{r.sector_b}</td>
+                  <td>{r.start_date}</td>
+                  <td class:pos={r.low_dd_cagr_pct >= 0} class:neg={r.low_dd_cagr_pct < 0}>{fmtPct(r.low_dd_cagr_pct)}</td>
+                  <td>{r.low_dd_sharpe.toFixed(2)}</td>
+                  <td class="neg">{fmtPct(r.low_dd_max_dd_pct)}</td>
+                  <td class:pos={r.high_cagr_pct >= 0} class:neg={r.high_cagr_pct < 0}>{fmtPct(r.high_cagr_pct)}</td>
+                  <td>{r.high_sharpe.toFixed(2)}</td>
+                  <td class="neg">{fmtPct(r.high_max_dd_pct)}</td>
+                  <td><span class="ev-tag {actionTone(r.low_dd_signal)}">{r.low_dd_signal}</span></td>
+                  <td>
+                    <button
+                      class="del-btn"
+                      on:click|stopPropagation={() => handleDeletePair(r.asset_a, r.asset_b)}
+                      title="Hapus pasangan"
+                    >
+                      &times;
+                    </button>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    </div>
   {/if}
-
-  <!-- 5. PERSISTENT PAIR LEADERBOARD -->
-  <div class="panel">
-    <div class="panel-head-row">
-      <div class="panel-title">
-        Persistent Pair Watchlist ({leaderboard?.rows.length ?? 0} Pairs | Run From {runStartDate})
-      </div>
-      <div class="add-pair-form">
-        <input type="text" placeholder="Symbol X (e.g. LEU)" bind:value={newAssetB} class="sk-input sm" />
-        <input type="text" placeholder="Sector" bind:value={newSector} class="sk-input sm" />
-        <input type="text" placeholder="Notes" bind:value={newNotes} class="sk-input" />
-        <label class="chk-lbl">
-          <input type="checkbox" bind:checked={newPre2018} />
-          <span>Pre-2018</span>
-        </label>
-        <button class="sk-btn" on:click={handleAddPair}>+ PERSIST &amp; SUBSCRIBE</button>
-      </div>
-    </div>
-
-    {#if lbLoading}
-      <div class="muted-note">Computing persistent pair leaderboard...</div>
-    {:else if leaderboard}
-      <div class="table-wrap">
-        <table class="sk-table tabular-nums">
-          <thead>
-            <tr>
-              <th>Pair</th>
-              <th>Sector</th>
-              <th>Window</th>
-              <th>Bal CAGR</th>
-              <th>Bal Sh</th>
-              <th>Bal MDD</th>
-              <th>Grw CAGR</th>
-              <th>Grw Sh</th>
-              <th>Grw MDD</th>
-              <th>Sinyal Terbaru</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each leaderboard.rows as r}
-              <tr
-                class="clickable-row"
-                class:selected-row={r.asset_a === assetA && r.asset_b === assetB}
-                on:click={() => selectPair(r.asset_a, r.asset_b)}
-              >
-                <td><strong>{r.asset_a} + {r.asset_b}</strong></td>
-                <td>{r.sector_b}</td>
-                <td>{r.start_date}</td>
-                <td class:pos={r.low_dd_cagr_pct >= 0} class:neg={r.low_dd_cagr_pct < 0}>{fmtPct(r.low_dd_cagr_pct)}</td>
-                <td>{r.low_dd_sharpe.toFixed(2)}</td>
-                <td class="neg">{fmtPct(r.low_dd_max_dd_pct)}</td>
-                <td class:pos={r.high_cagr_pct >= 0} class:neg={r.high_cagr_pct < 0}>{fmtPct(r.high_cagr_pct)}</td>
-                <td>{r.high_sharpe.toFixed(2)}</td>
-                <td class="neg">{fmtPct(r.high_max_dd_pct)}</td>
-                <td><span class="ev-tag {signalTone(r.low_dd_signal)}">{r.low_dd_signal}</span></td>
-                <td>
-                  <button
-                    class="del-btn"
-                    on:click|stopPropagation={() => handleDeletePair(r.asset_a, r.asset_b)}
-                    title="Remove persisted pair"
-                  >
-                    &times;
-                  </button>
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    {/if}
-  </div>
 </div>
 
 <style>
@@ -549,12 +574,12 @@
     color: #e2e8f0;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
     overflow-y: auto;
     height: 100%;
     box-sizing: border-box;
   }
-  .sk-header {
+  .top-bar {
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
@@ -563,12 +588,55 @@
     border-bottom: 1px solid #1e293b;
     padding-bottom: 12px;
   }
-  .sk-title { margin: 0; font-size: 17px; font-weight: 700; color: #f8fafc; }
-  .sk-subtitle { margin: 4px 0 0; font-size: 12px; color: #94a3b8; }
-  .sk-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+  .pair-select-group { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+  .brand-title h2 { margin: 0; font-size: 17px; font-weight: 700; color: #f8fafc; }
+  .sub-rule { font-size: 11px; color: #94a3b8; }
+  .pair-inputs { display: flex; gap: 8px; }
+  .mode-switch { display: flex; gap: 8px; flex-wrap: wrap; }
+  .mode-btn {
+    background: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 7px 12px;
+    color: #cbd5e1;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .mode-btn span { font-size: 10px; color: #94a3b8; }
+  .mode-btn.cyan.active { border-color: #22d3ee; background: rgba(34, 211, 238, 0.12); color: #f8fafc; }
+  .mode-btn.amber.active { border-color: #f59e0b; background: rgba(245, 158, 11, 0.12); color: #f8fafc; }
+
+  .window-bar {
+    background: #0f172a;
+    border: 1px solid #1e293b;
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 12px;
+  }
+  .window-fields { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+  .preset-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .chips-lbl { font-size: 11px; color: #94a3b8; margin-right: 4px; }
+  .chip-btn {
+    background: #020617;
+    border: 1px solid #334155;
+    color: #cbd5e1;
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .chip-btn.active { background: #0284c7; border-color: #0284c7; color: #fff; font-weight: 600; }
+
   .sk-field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: #94a3b8; }
   .sk-input, .sk-select {
-    background: #0f172a;
+    background: #020617;
     border: 1px solid #334155;
     color: #f8fafc;
     border-radius: 6px;
@@ -595,81 +663,61 @@
     border-radius: 6px;
     font-size: 12px;
   }
-  .macro-strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  .macro-badge {
-    font-size: 11px;
-    font-weight: 700;
-    padding: 4px 10px;
-    border-radius: 999px;
-    background: rgba(16, 185, 129, 0.15);
-    border: 1px solid #10b981;
-    color: #6ee7b7;
-  }
-  .macro-badge.danger {
-    background: rgba(239, 68, 68, 0.2);
-    border-color: #ef4444;
-    color: #fca5a5;
-  }
-  .macro-chip {
-    font-size: 11px;
-    padding: 3px 8px;
-    border-radius: 6px;
-    background: #0f172a;
-    border: 1px solid #334155;
-    color: #94a3b8;
-  }
-  .macro-chip.tripped {
-    border-color: #f59e0b;
-    color: #fcd34d;
-    background: rgba(245, 158, 11, 0.12);
-  }
-  .preset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; }
-  .preset-card {
+
+  .hero-card {
     background: #0f172a;
     border: 1px solid #1e293b;
+    border-left: 4px solid #38bdf8;
     border-radius: 8px;
     padding: 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .preset-card.cyan { border-top: 3px solid #22d3ee; }
-  .preset-card.amber { border-top: 3px solid #f59e0b; }
-  .preset-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-  .preset-name { font-size: 14px; font-weight: 700; color: #f8fafc; }
-  .preset-desc { font-size: 11px; color: #94a3b8; margin-top: 2px; }
-  .signal-pill, .ev-tag {
-    font-size: 10px;
-    font-weight: 700;
-    padding: 3px 8px;
-    border-radius: 4px;
-    white-space: nowrap;
-  }
-  .signal-pill.active, .ev-tag.active { background: rgba(16, 185, 129, 0.18); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4); }
-  .signal-pill.partial, .ev-tag.partial { background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); }
-  .signal-pill.cash, .ev-tag.cash { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
-  .alloc-strip { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  .alloc-item {
-    background: #020617;
-    border: 1px solid #1e293b;
-    border-radius: 6px;
-    padding: 8px 10px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-  }
-  .alloc-lbl { font-size: 11px; color: #94a3b8; font-weight: 600; }
-  .alloc-val { font-size: 15px; font-weight: 700; color: #f8fafc; }
-  .kpi-strip {
     display: grid;
-    grid-template-columns: repeat(6, 1fr);
-    gap: 6px;
-    border-top: 1px solid #1e293b;
-    padding-top: 8px;
-    font-size: 11px;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 16px;
   }
-  .kpi-strip > div { display: flex; flex-direction: column; gap: 2px; }
-  .kpi-strip span { font-size: 10px; color: #64748b; text-transform: uppercase; }
+  .hero-kicker { font-size: 11px; color: #94a3b8; font-weight: 700; letter-spacing: 0.04em; }
+  .hero-action-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
+  .hero-action-badge {
+    font-size: 15px;
+    font-weight: 800;
+    padding: 6px 14px;
+    border-radius: 6px;
+  }
+  .hero-action-badge.active { background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid #10b981; }
+  .hero-action-badge.partial { background: rgba(56, 189, 248, 0.18); color: #38bdf8; border: 1px solid #38bdf8; }
+  .hero-action-badge.cash { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid #ef4444; }
+  .hero-regime { font-size: 12px; color: #cbd5e1; font-weight: 600; }
+  .hero-last-ev { font-size: 11px; color: #94a3b8; margin-top: 6px; }
+
+  .alloc-wrap { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+  .alloc-bar { height: 12px; border-radius: 999px; overflow: hidden; display: flex; background: #020617; }
+  .seg.a { background: #22d3ee; }
+  .seg.b { background: #f59e0b; }
+  .seg.c { background: #475569; }
+  .alloc-legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; }
+  .dot::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+  .dot.a::before { background: #22d3ee; }
+  .dot.b::before { background: #f59e0b; }
+  .dot.c::before { background: #475569; }
+
+  .hero-right { display: flex; flex-direction: column; gap: 10px; justify-content: space-between; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .kpi-box { background: #020617; border: 1px solid #1e293b; border-radius: 6px; padding: 8px 10px; display: flex; flex-direction: column; }
+  .kpi-box span { font-size: 10px; color: #64748b; text-transform: uppercase; }
+  .kpi-box strong { font-size: 15px; margin-top: 2px; }
+  .compare-note { font-size: 11px; color: #94a3b8; }
+
+  .macro-strip { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .macro-badge {
+    font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px;
+    background: rgba(16, 185, 129, 0.15); border: 1px solid #10b981; color: #6ee7b7;
+  }
+  .macro-badge.danger { background: rgba(239, 68, 68, 0.2); border-color: #ef4444; color: #fca5a5; }
+  .macro-chip { font-size: 10px; padding: 2px 7px; border-radius: 5px; background: #020617; border: 1px solid #334155; color: #94a3b8; }
+  .macro-chip.tripped { border-color: #f59e0b; color: #fcd34d; background: rgba(245, 158, 11, 0.12); }
+
+  .main-split { display: grid; grid-template-columns: 1.25fr 1fr; gap: 12px; }
+  @media (max-width: 1024px) { .main-split { grid-template-columns: 1fr; } }
+
   .chart-box, .panel {
     background: #0f172a;
     border: 1px solid #1e293b;
@@ -681,32 +729,23 @@
   .lg.cyan { color: #22d3ee; }
   .lg.amber { color: #f59e0b; }
   .scale-btn { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; border-radius: 4px; padding: 2px 8px; font-size: 11px; cursor: pointer; }
-  .lw-chart { width: 100%; height: 280px; }
+  .lw-chart { width: 100%; height: 290px; }
+
   .panel-title { font-size: 13px; font-weight: 700; color: #f8fafc; }
-  .summary-toggle { cursor: pointer; }
   .panel-head-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
-  .filter-pills { display: flex; gap: 6px; }
-  .fp-btn {
-    background: #020617;
-    border: 1px solid #334155;
-    color: #94a3b8;
-    border-radius: 5px;
-    padding: 4px 10px;
-    font-size: 11px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .fp-btn.active { background: #0284c7; border-color: #0284c7; color: #fff; }
   .add-pair-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .chk-lbl { display: flex; align-items: center; gap: 4px; font-size: 11px; color: #cbd5e1; }
   .table-wrap { overflow-x: auto; }
-  .table-wrap.max-h { max-height: 300px; overflow-y: auto; }
+  .table-wrap.max-h { max-height: 290px; overflow-y: auto; }
   .sk-table { width: 100%; border-collapse: collapse; font-size: 11px; }
   .sk-table th, .sk-table td { padding: 6px 8px; border-bottom: 1px solid #1e293b; text-align: right; white-space: nowrap; }
   .sk-table th:first-child, .sk-table td:first-child,
-  .sk-table th:nth-child(2), .sk-table td:nth-child(2),
-  .sk-table th:nth-child(3), .sk-table td:nth-child(3) { text-align: left; }
+  .sk-table th:nth-child(2), .sk-table td:nth-child(2) { text-align: left; }
   .sk-table th { color: #94a3b8; font-weight: 600; position: sticky; top: 0; background: #0f172a; }
+  .ev-tag { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 4px; white-space: nowrap; }
+  .ev-tag.active { background: rgba(16, 185, 129, 0.18); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4); }
+  .ev-tag.partial { background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); }
+  .ev-tag.cash { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
   .clickable-row { cursor: pointer; }
   .clickable-row:hover { background: rgba(56, 189, 248, 0.08); }
   .selected-row { background: rgba(34, 211, 238, 0.14); }

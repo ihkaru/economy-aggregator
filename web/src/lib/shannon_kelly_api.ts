@@ -36,9 +36,22 @@ export interface ShannonKellyPresetResult {
   current_w_b: number;
   current_w_cash: number;
   current_signal: string;
+  today_action: string;
+  last_event_date: string | null;
+  last_event_label: string | null;
   current_macro_stress: number;
   series: ShannonKellyPoint[];
   bad_start_stress: BadStartStressRow[];
+}
+
+export interface DataSourceInfo {
+  symbol: string;
+  role: string;
+  provider: string;
+  asset_class: string;
+  bars: number;
+  first_date: string;
+  last_date: string;
 }
 
 export interface MacroStatusSnapshot {
@@ -64,6 +77,7 @@ export interface ShannonKellyResponse {
   low_dd: ShannonKellyPresetResult;
   high_cagr: ShannonKellyPresetResult;
   macro_status: MacroStatusSnapshot;
+  data_sources?: DataSourceInfo[];
 }
 
 export interface ShannonKellyPair {

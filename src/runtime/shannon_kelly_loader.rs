@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use crate::core::shannon_kelly_pairs::ShannonKellyPairManager;
-use crate::features::analytics::{evaluate_shannon_kelly, ShannonKellyResponse, ShannonPricePoint};
+use crate::features::analytics::{
+    evaluate_shannon_kelly, DataSourceInfo, ShannonKellyResponse, ShannonPricePoint,
+};
 use crate::features::storage::LakeReader;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,7 +37,11 @@ pub struct ShannonKellyLeaderboardResponse {
     pub rows: Vec<ShannonKellyLeaderboardRow>,
 }
 
-fn read_symbol_series(lake_dir: &Path, sym: &str, as_of: NaiveDate) -> Vec<ShannonPricePoint> {
+fn read_symbol_with_meta(
+    lake_dir: &Path,
+    sym: &str,
+    as_of: NaiveDate,
+) -> (Vec<ShannonPricePoint>, String, String) {
     let classes = [Some("equities"), Some("crypto"), Some("commodities"), Some("forex"), None];
     for ac in classes {
         let mut cs = LakeReader::read_candles(lake_dir, ac, sym, "1d", None, None).unwrap_or_default();
@@ -43,16 +49,46 @@ fn read_symbol_series(lake_dir: &Path, sym: &str, as_of: NaiveDate) -> Vec<Shann
             cs.retain(|c| c.timestamp_utc.date_naive() <= as_of);
             cs.sort_by_key(|c| c.timestamp_utc);
             cs.dedup_by_key(|c| c.timestamp_utc.date_naive());
-            return cs
+            let ac_name = ac.unwrap_or("lakehouse").to_string();
+            let provider = if ac == Some("crypto") {
+                "Binance Lakehouse (1d)"
+            } else {
+                "Yahoo Finance Lakehouse (1d)"
+            }
+            .to_string();
+            let pts = cs
                 .into_iter()
                 .map(|c| ShannonPricePoint {
                     date: c.timestamp_utc.date_naive(),
                     close: c.close,
                 })
                 .collect();
+            return (pts, ac_name, provider);
         }
     }
-    Vec::new()
+    (Vec::new(), "missing".to_string(), "Unavailable".to_string())
+}
+
+fn read_symbol_series(lake_dir: &Path, sym: &str, as_of: NaiveDate) -> Vec<ShannonPricePoint> {
+    read_symbol_with_meta(lake_dir, sym, as_of).0
+}
+
+fn make_source_info(
+    sym: &str,
+    role: &str,
+    provider: String,
+    asset_class: String,
+    pts: &[ShannonPricePoint],
+) -> DataSourceInfo {
+    DataSourceInfo {
+        symbol: sym.to_string(),
+        role: role.to_string(),
+        provider,
+        asset_class,
+        bars: pts.len(),
+        first_date: pts.first().map(|p| p.date.format("%Y-%m-%d").to_string()).unwrap_or_default(),
+        last_date: pts.last().map(|p| p.date.format("%Y-%m-%d").to_string()).unwrap_or_default(),
+    }
 }
 
 pub fn build_shannon_kelly_analysis(
@@ -66,22 +102,22 @@ pub fn build_shannon_kelly_analysis(
     let a = asset_a.trim().to_ascii_uppercase();
     let b = asset_b.trim().to_ascii_uppercase();
 
-    let series_a = read_symbol_series(lake_dir, &a, as_of);
+    let (series_a, ac_a, prov_a) = read_symbol_with_meta(lake_dir, &a, as_of);
     if series_a.is_empty() {
         return Err(format!("No lakehouse daily candles found for '{}'.", a));
     }
-    let series_b = read_symbol_series(lake_dir, &b, as_of);
+    let (series_b, ac_b, prov_b) = read_symbol_with_meta(lake_dir, &b, as_of);
     if series_b.is_empty() {
         return Err(format!("No lakehouse daily candles found for '{}'.", b));
     }
 
-    let move_s = read_symbol_series(lake_dir, "^MOVE", as_of);
-    let shy_s = read_symbol_series(lake_dir, "SHY", as_of);
-    let hyg_s = read_symbol_series(lake_dir, "HYG", as_of);
-    let lqd_s = read_symbol_series(lake_dir, "LQD", as_of);
-    let tnx_s = read_symbol_series(lake_dir, "^TNX", as_of);
+    let (move_s, ac_m, prov_m) = read_symbol_with_meta(lake_dir, "^MOVE", as_of);
+    let (shy_s, ac_s, prov_s) = read_symbol_with_meta(lake_dir, "SHY", as_of);
+    let (hyg_s, ac_h, prov_h) = read_symbol_with_meta(lake_dir, "HYG", as_of);
+    let (lqd_s, ac_l, prov_l) = read_symbol_with_meta(lake_dir, "LQD", as_of);
+    let (tnx_s, ac_t, prov_t) = read_symbol_with_meta(lake_dir, "^TNX", as_of);
 
-    evaluate_shannon_kelly(
+    let mut res = evaluate_shannon_kelly(
         &a,
         &b,
         data_start,
@@ -93,7 +129,19 @@ pub fn build_shannon_kelly_analysis(
         &hyg_s,
         &lqd_s,
         &tnx_s,
-    )
+    )?;
+
+    res.data_sources = vec![
+        make_source_info(&a, "Core Asset (TSM)", prov_a, ac_a, &series_a),
+        make_source_info(&b, "Complementary Asset X", prov_b, ac_b, &series_b),
+        make_source_info("^MOVE", "Macro: Bond Volatility (>120)", prov_m, ac_m, &move_s),
+        make_source_info("SHY", "Macro: 1-3Y Treasury (63d <-1%)", prov_s, ac_s, &shy_s),
+        make_source_info("HYG", "Macro: High-Yield Credit (21d)", prov_h, ac_h, &hyg_s),
+        make_source_info("LQD", "Macro: Inv-Grade Credit (21d)", prov_l, ac_l, &lqd_s),
+        make_source_info("^TNX", "Macro: 10Y Yield Shock (21d >+0.50)", prov_t, ac_t, &tnx_s),
+    ];
+
+    Ok(res)
 }
 
 pub fn build_shannon_kelly_leaderboard(

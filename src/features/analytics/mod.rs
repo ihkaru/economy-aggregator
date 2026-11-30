@@ -67,7 +67,7 @@ pub use smh_predictive::{
     evaluate_smh_predictive, SmhPredictiveInputs, SmhPredictiveResponse, TradeSignal,
 };
 pub use supply_chain_analysis::{evaluate_supply_chain_lead_lag, SupplyChainAnalysisResponse};
-pub use shannon_kelly::{evaluate_shannon_kelly, PricePoint as ShannonPricePoint, ShannonKellyResponse};
+pub use shannon_kelly::{evaluate_shannon_kelly, DataSourceInfo, PricePoint as ShannonPricePoint, ShannonKellyResponse};
 pub use reconcile_cli::handle_reconcile;
 pub use runner::handle_analyze;
 pub use synthetic_bond::{DayCountConvention, SyntheticBondAccumulator};

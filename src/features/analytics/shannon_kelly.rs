@@ -82,9 +82,23 @@ pub struct ShannonKellyPresetResult {
     pub current_w_b: f64,
     pub current_w_cash: f64,
     pub current_signal: String,
+    pub today_action: String,
+    pub last_event_date: Option<String>,
+    pub last_event_label: Option<String>,
     pub current_macro_stress: u8,
     pub series: Vec<ShannonKellyPoint>,
     pub bad_start_stress: Vec<BadStartStressRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataSourceInfo {
+    pub symbol: String,
+    pub role: String,
+    pub provider: String,
+    pub asset_class: String,
+    pub bars: usize,
+    pub first_date: String,
+    pub last_date: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +115,8 @@ pub struct ShannonKellyResponse {
     pub low_dd: ShannonKellyPresetResult,
     pub high_cagr: ShannonKellyPresetResult,
     pub macro_status: MacroStatusSnapshot,
+    #[serde(default)]
+    pub data_sources: Vec<DataSourceInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -515,6 +531,32 @@ pub fn evaluate_shannon_kelly(
     let end_str = dates.last().unwrap().format("%Y-%m-%d").to_string();
     let start_str = low_row.start_date.clone();
 
+    let extract_action = |series: &[ShannonKellyPoint]| -> (String, Option<String>, Option<String>) {
+        let last_ev = series.iter().rev().find(|p| p.event.is_some());
+        let today_ev = series.last().and_then(|p| p.event.as_ref());
+        let today_action = if let Some(ev) = today_ev {
+            if ev.contains("CASH") {
+                "SELL -> CASH".to_string()
+            } else if ev.contains("ENTER") {
+                "BUY / ENTER".to_string()
+            } else {
+                "REBALANCE".to_string()
+            }
+        } else if series.last().map(|p| p.w_cash >= 0.999).unwrap_or(false) {
+            "HOLD CASH (WAIT)".to_string()
+        } else {
+            "HOLD POSITION".to_string()
+        };
+        (
+            today_action,
+            last_ev.map(|p| p.date.clone()),
+            last_ev.and_then(|p| p.event.clone()),
+        )
+    };
+
+    let (l_act, l_ev_date, l_ev_lbl) = extract_action(&low_series);
+    let (h_act, h_ev_date, h_ev_lbl) = extract_action(&hi_series);
+
     Ok(ShannonKellyResponse {
         asset_a: asset_a.to_string(),
         asset_b: asset_b.to_string(),
@@ -543,6 +585,9 @@ pub fn evaluate_shannon_kelly(
             current_w_b: lwb,
             current_w_cash: lwc,
             current_signal: lsig,
+            today_action: l_act,
+            last_event_date: l_ev_date,
+            last_event_label: l_ev_lbl,
             current_macro_stress: lstress,
             series: low_series,
             bad_start_stress: low_stress,
@@ -565,6 +610,9 @@ pub fn evaluate_shannon_kelly(
             current_w_b: hwb,
             current_w_cash: hwc,
             current_signal: hsig,
+            today_action: h_act,
+            last_event_date: h_ev_date,
+            last_event_label: h_ev_lbl,
             current_macro_stress: hstress,
             series: hi_series,
             bad_start_stress: hi_stress,
@@ -578,6 +626,7 @@ pub fn evaluate_shannon_kelly(
             hyg_lqd_weak: last_m.hyg_lqd_weak,
             tnx_shock: last_m.tnx_shock,
         },
+        data_sources: Vec::new(),
     })
 }
 
