@@ -31,6 +31,7 @@
   let dataStartDate = '';
   let runStartDate = '2018-01-02';
   let activeMode: 'BALANCED' | 'GROWTH' = 'GROWTH';
+  let historyFilter: 'ACTIVE' | 'BOTH' | 'BALANCED' | 'GROWTH' = 'ACTIVE';
   let logScale = true;
 
   let registry: ShannonKellyPairRegistry | null = null;
@@ -120,7 +121,7 @@
       await tick();
       ensureChart();
       if (data && chartHandle) {
-        chartHandle.update(data, logScale);
+        chartHandle.update(data, logScale, activeMode);
       }
     } catch (e: unknown) {
       errorMsg = e instanceof Error ? e.message : String(e);
@@ -185,6 +186,14 @@
     loadAnalysis();
   }
 
+  function setMode(mode: 'BALANCED' | 'GROWTH') {
+    activeMode = mode;
+    savePrefs();
+    if (data && chartHandle) {
+      chartHandle.update(data, logScale, activeMode);
+    }
+  }
+
   function toggleScale() {
     logScale = !logScale;
     savePrefs();
@@ -217,11 +226,20 @@
   $: pairOptions = registry?.pairs.map((p) => p.asset_b) ?? ['BNBUSDT', 'LLY', 'PWR', 'AMD', 'AXON', 'GLD'];
   $: activePreset = data ? (activeMode === 'BALANCED' ? data.low_dd : data.high_cagr) : null;
   $: otherPreset = data ? (activeMode === 'BALANCED' ? data.high_cagr : data.low_dd) : null;
-  $: activeSignals = activePreset
-    ? activePreset.series
-        .filter((p) => p.event)
-        .slice()
-        .reverse()
+  $: activeSignals = data
+    ? [
+        ...data.low_dd.series
+          .filter((p) => p.event)
+          .map((p) => ({ mode: 'BALANCED' as const, modeLabel: 'BALANCED 30/30', ...p })),
+        ...data.high_cagr.series
+          .filter((p) => p.event)
+          .map((p) => ({ mode: 'GROWTH' as const, modeLabel: 'GROWTH 40/40', ...p })),
+      ]
+        .filter((ev) => {
+          const effective = historyFilter === 'ACTIVE' ? activeMode : historyFilter;
+          return effective === 'BOTH' || ev.mode === effective;
+        })
+        .sort((a, b) => b.date.localeCompare(a.date))
         .slice(0, 60)
     : [];
 </script>
@@ -257,7 +275,7 @@
       <button
         class="mode-btn cyan"
         class:active={activeMode === 'BALANCED'}
-        on:click={() => { activeMode = 'BALANCED'; savePrefs(); }}
+        on:click={() => setMode('BALANCED')}
       >
         <strong>Balanced (30/30)</strong>
         <span>Single 35% &middot; MaxDD rendah</span>
@@ -265,7 +283,7 @@
       <button
         class="mode-btn amber"
         class:active={activeMode === 'GROWTH'}
-        on:click={() => { activeMode = 'GROWTH'; savePrefs(); }}
+        on:click={() => setMode('GROWTH')}
       >
         <strong>Growth (40/40)</strong>
         <span>Single 45% &middot; Potensi CAGR tinggi</span>
@@ -414,8 +432,8 @@
         <div class="chart-head">
           <span>Kurva Equity &amp; Penanda Sinyal ({data.start_date} &rarr; {data.end_date})</span>
           <div class="chart-legend">
-            <span class="lg cyan">&mdash; Balanced 30/30</span>
-            <span class="lg amber">&mdash; Growth 40/40</span>
+            <span class="lg cyan">&mdash; Balanced 30/30 {activeMode === 'BALANCED' ? '(Marker Aktif)' : '(Pembanding)'}</span>
+            <span class="lg amber">&mdash; Growth 40/40 {activeMode === 'GROWTH' ? '(Marker Aktif)' : '(Pembanding)'}</span>
             <button class="scale-btn" on:click={toggleScale}>
               Scale: {logScale ? 'LOG' : 'LINEAR'}
             </button>
@@ -425,14 +443,31 @@
       </div>
 
       <div class="panel">
-        <div class="panel-title" style="margin-bottom: 8px;">
-          Riwayat Sinyal Terdahulu &mdash; {activePreset.label} ({activeSignals.length} Aksi Terbaru)
+        <div class="panel-head-row" style="margin-bottom: 8px;">
+          <div class="panel-title">
+            Riwayat Sinyal Terdahulu ({activeSignals.length} Aksi)
+          </div>
+          <div class="filter-pills">
+            <button class="fp-btn" class:active={historyFilter === 'ACTIVE'} on:click={() => (historyFilter = 'ACTIVE')}>
+              Aktif ({activeMode === 'BALANCED' ? '30/30' : '40/40'})
+            </button>
+            <button class="fp-btn" class:active={historyFilter === 'BOTH'} on:click={() => (historyFilter = 'BOTH')}>
+              Keduanya
+            </button>
+            <button class="fp-btn" class:active={historyFilter === 'BALANCED'} on:click={() => (historyFilter = 'BALANCED')}>
+              Balanced
+            </button>
+            <button class="fp-btn" class:active={historyFilter === 'GROWTH'} on:click={() => (historyFilter = 'GROWTH')}>
+              Growth
+            </button>
+          </div>
         </div>
         <div class="table-wrap max-h">
           <table class="sk-table tabular-nums">
             <thead>
               <tr>
                 <th>Tanggal</th>
+                <th>Strategi</th>
                 <th>Sinyal / Aksi</th>
                 <th>{data.asset_a}</th>
                 <th>{data.asset_b}</th>
@@ -445,6 +480,11 @@
               {#each activeSignals as ev}
                 <tr>
                   <td>{ev.date}</td>
+                  <td>
+                    <span class="strat-pill {ev.mode === 'BALANCED' ? 'cyan' : 'amber'}">
+                      {ev.modeLabel}
+                    </span>
+                  </td>
                   <td><span class="ev-tag {actionTone(ev.event ?? '')}">{ev.event}</span></td>
                   <td>{(ev.w_a * 100).toFixed(1)}%</td>
                   <td>{(ev.w_b * 100).toFixed(1)}%</td>
@@ -746,6 +786,27 @@
   .ev-tag.active { background: rgba(16, 185, 129, 0.18); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4); }
   .ev-tag.partial { background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); }
   .ev-tag.cash { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
+  .filter-pills { display: flex; gap: 5px; flex-wrap: wrap; }
+  .fp-btn {
+    background: #020617;
+    border: 1px solid #334155;
+    color: #94a3b8;
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .fp-btn.active { background: #0284c7; border-color: #0284c7; color: #fff; }
+  .strat-pill {
+    font-size: 9px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 4px;
+    white-space: nowrap;
+  }
+  .strat-pill.cyan { background: rgba(34, 211, 238, 0.14); color: #22d3ee; border: 1px solid rgba(34, 211, 238, 0.35); }
+  .strat-pill.amber { background: rgba(245, 158, 11, 0.14); color: #f59e0b; border: 1px solid rgba(245, 158, 11, 0.35); }
   .clickable-row { cursor: pointer; }
   .clickable-row:hover { background: rgba(56, 189, 248, 0.08); }
   .selected-row { background: rgba(34, 211, 238, 0.14); }
