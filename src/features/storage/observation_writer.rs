@@ -228,10 +228,15 @@ impl ObservationWriter {
 fn collect_leaf_dirs(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let mut has_parquet = false;
     for entry in fs::read_dir(root)? {
-        let p = entry?.path();
-        if p.is_dir() {
-            collect_leaf_dirs(&p, out)?;
-        } else if p.extension().and_then(|e| e.to_str()) == Some("parquet") {
+        let entry = entry?;
+        if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+            collect_leaf_dirs(&entry.path(), out)?;
+        } else if !has_parquet
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|s| s.ends_with(".parquet"))
+        {
             has_parquet = true;
         }
     }

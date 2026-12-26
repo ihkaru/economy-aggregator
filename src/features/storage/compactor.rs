@@ -58,21 +58,24 @@ impl LakeCompactor {
             });
         }
 
-        // 1. Collect all chunk_*.parquet and duplicate compacted_*.parquet files
-        let mut chunk_paths = Vec::new();
+        // 1. Collect all chunk_*.parquet and duplicate compacted_*.parquet files (sorted by d_ino on Unix to cut HDD seeks)
+        let mut chunk_entries: Vec<(u64, PathBuf)> = Vec::new();
         for entry in fs::read_dir(part_dir)? {
             let entry = entry?;
-            let path = entry.path();
-            if let Some(file_name) = path.file_name().and_then(|f| f.to_str()) {
+            let fname = entry.file_name();
+            if let Some(file_name) = fname.to_str() {
                 if (file_name.starts_with("chunk_") || file_name.starts_with("compacted_"))
                     && file_name.ends_with(".parquet")
                 {
-                    chunk_paths.push(path);
+                    #[cfg(unix)]
+                    let ino = std::os::unix::fs::DirEntryExt::ino(&entry);
+                    #[cfg(not(unix))]
+                    let ino = 0u64;
+                    chunk_entries.push((ino, entry.path()));
                 }
             }
         }
-
-        if chunk_paths.len() < min_files {
+        if chunk_entries.len() < min_files {
             return Ok(CompactionResult {
                 partition_dir: part_dir.to_path_buf(),
                 files_compacted: 0,
@@ -81,6 +84,8 @@ impl LakeCompactor {
                 compacted_file: None,
             });
         }
+        chunk_entries.sort_unstable_by_key(|(ino, _)| *ino);
+        let chunk_paths: Vec<PathBuf> = chunk_entries.into_iter().map(|(_, p)| p).collect();
 
         // 2. Read and deserialize candles from each micro-chunk (quarantine corrupt/truncated chunks instead of aborting lake)
         let mut all_candles: Vec<AggregatorCandle> = Vec::new();
@@ -215,13 +220,22 @@ impl LakeCompactor {
         } else {
             Self::collect_partition_dirs(root_dir, &mut dirs);
         }
+        tracing::info!("Compactor discovered {} candidate partition dir(s)", dirs.len());
 
         for dir in dirs {
             if dir.components().any(|c| c.as_os_str() == "observations" || c.as_os_str() == "macro" || c.as_os_str() == "prediction_markets") {
                 continue;
             }
             match self.compact_partition(&dir, min_files) {
-                Ok(res) if res.files_compacted > 0 => results.push(res),
+                Ok(res) if res.files_compacted > 0 => {
+                    tracing::info!(
+                        "Compacted {} files -> {} rows in {}",
+                        res.files_compacted,
+                        res.total_rows_after,
+                        res.partition_dir.display()
+                    );
+                    results.push(res);
+                }
                 Err(e) => tracing::warn!("Compaction failed for {}: {}", dir.display(), e),
                 _ => {}
             }
@@ -236,16 +250,29 @@ impl LakeCompactor {
     }
 
     fn collect_partition_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
+        let is_month_leaf = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|s| s.starts_with("month="));
         if let Ok(entries) = fs::read_dir(dir) {
             let mut has_chunks = false;
             let mut subdirs = Vec::new();
             for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    subdirs.push(p);
-                } else if let Some(name) = p.file_name().and_then(|f| f.to_str()) {
-                    if name.starts_with("chunk_") && name.ends_with(".parquet") {
-                        has_chunks = true;
+                // Use d_type from getdents64 (avoids stat() seeks across thousands of chunk files on HDD)
+                let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                if is_dir {
+                    subdirs.push(entry.path());
+                } else if !has_chunks {
+                    let fname = entry.file_name();
+                    if let Some(name) = fname.to_str() {
+                        if (name.starts_with("chunk_") || name.starts_with("compacted_"))
+                            && name.ends_with(".parquet")
+                        {
+                            has_chunks = true;
+                            if is_month_leaf {
+                                break;
+                            }
+                        }
                     }
                 }
             }
