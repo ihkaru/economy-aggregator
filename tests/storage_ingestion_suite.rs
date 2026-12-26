@@ -10,3 +10,5 @@ mod test_data_mitigations;
 mod test_search_subscription_and_catchup;
 #[path = "storage_ingestion/test_live_sources.rs"]
 mod test_live_sources;
+#[path = "storage_ingestion/test_io_optimization_fixes.rs"]
+mod test_io_optimization_fixes;

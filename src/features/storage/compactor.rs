@@ -58,13 +58,15 @@ impl LakeCompactor {
             });
         }
 
-        // 1. Collect all chunk_*.parquet files (ignore already compacted_*)
+        // 1. Collect all chunk_*.parquet and duplicate compacted_*.parquet files
         let mut chunk_paths = Vec::new();
         for entry in fs::read_dir(part_dir)? {
             let entry = entry?;
             let path = entry.path();
             if let Some(file_name) = path.file_name().and_then(|f| f.to_str()) {
-                if file_name.starts_with("chunk_") && file_name.ends_with(".parquet") {
+                if (file_name.starts_with("chunk_") || file_name.starts_with("compacted_"))
+                    && file_name.ends_with(".parquet")
+                {
                     chunk_paths.push(path);
                 }
             }
@@ -80,18 +82,60 @@ impl LakeCompactor {
             });
         }
 
-        // 2. Read and deserialize candles from each micro-chunk
+        // 2. Read and deserialize candles from each micro-chunk (quarantine corrupt/truncated chunks instead of aborting lake)
         let mut all_candles: Vec<AggregatorCandle> = Vec::new();
+        let mut bad_paths: Vec<PathBuf> = Vec::new();
         for path in &chunk_paths {
-            let file = File::open(path)?;
-            let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
-            let mut reader = builder.build()?;
+            let file = match File::open(path) {
+                Ok(f) => f,
+                Err(_) => {
+                    bad_paths.push(path.clone());
+                    continue;
+                }
+            };
+            let builder = match ParquetRecordBatchReaderBuilder::try_new(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!("Skipping corrupt Parquet chunk {}: {}", path.display(), e);
+                    bad_paths.push(path.clone());
+                    continue;
+                }
+            };
+            let mut reader = match builder.build() {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("Skipping unreadable Parquet chunk {}: {}", path.display(), e);
+                    bad_paths.push(path.clone());
+                    continue;
+                }
+            };
 
             while let Some(batch_res) = reader.next() {
-                let batch = batch_res?;
-                let candles = crate::features::storage::arrow_schema::record_batch_to_candles(&batch)?;
-                all_candles.extend(candles);
+                let batch = match batch_res {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!("Skipping corrupt batch in {}: {}", path.display(), e);
+                        bad_paths.push(path.clone());
+                        break;
+                    }
+                };
+                if let Ok(candles) = crate::features::storage::arrow_schema::record_batch_to_candles(&batch) {
+                    all_candles.extend(candles);
+                }
             }
+        }
+
+        if all_candles.is_empty() {
+            for bad in &bad_paths {
+                let _ = fs::remove_file(bad);
+            }
+            return Ok(CompactionResult {
+                partition_dir: part_dir.to_path_buf(),
+                files_compacted: bad_paths.len(),
+                total_rows_before: 0,
+                total_rows_after: 0,
+                compacted_file: None,
+            });
         }
 
         let total_rows_before = all_candles.len();
@@ -136,7 +180,8 @@ impl LakeCompactor {
         let file = File::create(&tmp_file)?;
         let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))?;
         writer.write(&batch)?;
-        writer.close()?;
+        let file = writer.into_inner()?;
+        file.sync_all()?;
 
         // Atomic file commit
         fs::rename(&tmp_file, &compacted_file)?;
@@ -175,15 +220,18 @@ impl LakeCompactor {
             if dir.components().any(|c| c.as_os_str() == "observations" || c.as_os_str() == "macro" || c.as_os_str() == "prediction_markets") {
                 continue;
             }
-            let res = self.compact_partition(&dir, min_files)?;
-            if res.files_compacted > 0 {
-                results.push(res);
+            match self.compact_partition(&dir, min_files) {
+                Ok(res) if res.files_compacted > 0 => results.push(res),
+                Err(e) => tracing::warn!("Compaction failed for {}: {}", dir.display(), e),
+                _ => {}
             }
         }
         let obs_writer = crate::features::storage::observation_writer::ObservationWriter::new(
             crate::features::storage::partition::PartitionResolver::new(root_dir.to_path_buf()),
         );
-        let _ = obs_writer.compact_all(min_files)?;
+        if let Err(e) = obs_writer.compact_all(min_files) {
+            tracing::warn!("Observation compaction error: {}", e);
+        }
         Ok(results)
     }
 

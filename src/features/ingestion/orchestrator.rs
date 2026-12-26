@@ -11,6 +11,10 @@ use tracing::{error, info, warn};
 use crate::core::config::LakehouseConfig;
 use crate::core::subscription::{SubscriptionItem, SubscriptionManager};
 use crate::features::ingestion::catch_up::{CatchUpEngine, CatchUpSummary};
+use crate::features::ingestion::watermark::WatermarkCache;
+
+const COMPACTION_INTERVAL_HOURS: i64 = 6;
+const DAILY_NOOP_COOLDOWN_SECS: i64 = 14_400;
 
 /// Evaluates whether a subscription is due to run based on its configured `poll_interval_secs`.
 pub fn is_subscription_due(
@@ -23,6 +27,19 @@ pub fn is_subscription_due(
         None => true,
         Some(prev) => now.signed_duration_since(prev).num_seconds() >= interval_secs,
     }
+}
+
+/// Evaluates whether wall-clock compaction is due (decoupled from slow loop iterations).
+pub fn should_run_compaction(last_compact_utc: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now.signed_duration_since(last_compact_utc).num_hours() >= COMPACTION_INTERVAL_HOURS
+}
+
+fn is_daily_only_non_crypto(sub: &SubscriptionItem) -> bool {
+    !sub.asset_class.eq_ignore_ascii_case("crypto")
+        && !sub.asset_class.eq_ignore_ascii_case("observations")
+        && !sub.asset_class.eq_ignore_ascii_case("macro")
+        && !sub.asset_class.eq_ignore_ascii_case("prediction_markets")
+        && sub.timeframes.iter().all(|tf| tf == "1d")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +57,7 @@ pub struct IngestionOrchestrator {
     config: LakehouseConfig,
     sub_manager: Arc<SubscriptionManager>,
     status: Arc<RwLock<OrchestratorStatus>>,
+    watermark_cache: Arc<WatermarkCache>,
 }
 
 impl IngestionOrchestrator {
@@ -57,6 +75,7 @@ impl IngestionOrchestrator {
             config,
             sub_manager,
             status,
+            watermark_cache: Arc::new(WatermarkCache::new()),
         }
     }
 
@@ -69,6 +88,7 @@ impl IngestionOrchestrator {
         let config = self.config.clone();
         let sub_manager = self.sub_manager.clone();
         let status_arc = self.status.clone();
+        let wm_cache = self.watermark_cache.clone();
 
         tokio::spawn(async move {
             {
@@ -79,26 +99,46 @@ impl IngestionOrchestrator {
 
             // 0. Startup compaction cleanup (merges any micro-chunk sprawl >= 4 files before catch-up)
             let boot_lake = config.lake_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 crate::features::storage::LakeCompactor::default().compact_all(&boot_lake, 4)
             })
-            .await;
+            .await
+            {
+                Ok(Ok(results)) if !results.is_empty() => {
+                    let merged: usize = results.iter().map(|r| r.files_compacted).sum();
+                    info!("🗜️ Startup compaction merged {} micro-chunks across {} partitions", merged, results.len());
+                }
+                Ok(Err(e)) => warn!("Startup compaction error: {}", e),
+                Err(e) => warn!("Startup compaction join error: {}", e),
+                _ => {}
+            }
+            let mut last_compact_utc = Utc::now();
 
             // 1. Initial Gap Catch-Up Run
-            let mut last_ran: HashMap<String, DateTime<Utc>> = HashMap::new();
-            run_gap_catch_up(&config, &sub_manager, &status_arc).await;
+            let mut next_due_at: HashMap<String, DateTime<Utc>> = HashMap::new();
+            let init_summaries =
+                run_gap_catch_up_filtered(&config, &sub_manager, &status_arc, &wm_cache, None, None, false).await;
             let boot_done = Utc::now();
             if let Ok(subs) = sub_manager.list_active() {
                 for s in subs {
-                    last_ran.insert(format!("{}:{}", s.source, s.symbol), boot_done);
+                    let key = format!("{}:{}", s.source, s.symbol);
+                    let added: usize = init_summaries
+                        .iter()
+                        .filter(|r| r.source == s.source && r.symbol == s.symbol)
+                        .map(|r| r.candles_ingested)
+                        .sum();
+                    let wait_secs = if added == 0 && is_daily_only_non_crypto(&s) {
+                        (s.poll_interval_secs.unwrap_or(900) as i64).max(DAILY_NOOP_COOLDOWN_SECS)
+                    } else {
+                        s.poll_interval_secs.unwrap_or(900).max(60) as i64
+                    };
+                    next_due_at.insert(key, boot_done + chrono::Duration::seconds(wait_secs));
                 }
             }
 
-            // 2. Per-Subscription Cadence Supervisor & Auto-Compaction Loop
-            let mut tick_counter: u64 = 0;
+            // 2. Per-Subscription Cadence Supervisor & Wall-Clock Auto-Compaction Loop
             loop {
                 sleep(Duration::from_secs(60)).await;
-                tick_counter += 1;
 
                 // Reload active subscriptions dynamically (allows live config additions)
                 let active_subs = match sub_manager.list_active() {
@@ -116,34 +156,47 @@ impl IngestionOrchestrator {
                     }
                 }
 
-                // Trigger ONLY subscriptions whose configured `poll_interval_secs` has elapsed
+                // Trigger ONLY subscriptions whose next_due_at has elapsed
                 let now = Utc::now();
                 let due_subs: Vec<SubscriptionItem> = active_subs
                     .into_iter()
                     .filter(|s| {
                         let key = format!("{}:{}", s.source, s.symbol);
-                        is_subscription_due(s, last_ran.get(&key).copied(), now)
+                        match next_due_at.get(&key) {
+                            None => true,
+                            Some(due) => now >= *due,
+                        }
                     })
                     .collect();
                 if !due_subs.is_empty() {
-                    let engine = CatchUpEngine::new(config.clone());
+                    let engine = CatchUpEngine::with_watermark_cache(config.clone(), wm_cache.clone());
                     let mut total_new = 0usize;
                     for sub in &due_subs {
                         let summaries = engine.catch_up_subscription(sub, false).await;
-                        total_new += summaries.iter().map(|s| s.candles_ingested).sum::<usize>();
-                        last_ran.insert(format!("{}:{}", sub.source, sub.symbol), Utc::now());
+                        let added: usize = summaries.iter().map(|s| s.candles_ingested).sum();
+                        total_new += added;
+                        let wait_secs = if added == 0 && is_daily_only_non_crypto(sub) {
+                            (sub.poll_interval_secs.unwrap_or(900) as i64).max(DAILY_NOOP_COOLDOWN_SECS)
+                        } else {
+                            sub.poll_interval_secs.unwrap_or(900).max(60) as i64
+                        };
+                        next_due_at.insert(
+                            format!("{}:{}", sub.source, sub.symbol),
+                            Utc::now() + chrono::Duration::seconds(wait_secs),
+                        );
                     }
                     if let Ok(mut st) = status_arc.write() {
                         st.last_catch_up_utc = Some(Utc::now().to_rfc3339());
                         st.total_candles_ingested_session += total_new;
                     }
                     if total_new > 0 {
-                        info!("✅ Cadence sync finished across {} due subscription(s): +{} new rows", due_subs.len(), total_new);
+                        info!("✅ Cadence sync finished across {} due subscription(s): +{} new/updated rows", due_subs.len(), total_new);
                     }
                 }
 
-                // Every 6 hours (360 ticks): Compact small Parquet micro-chunks off the async worker
-                if tick_counter % 360 == 0 {
+                // Wall-clock every 6 hours: Compact small Parquet micro-chunks off the async worker
+                if should_run_compaction(last_compact_utc, Utc::now()) {
+                    last_compact_utc = Utc::now();
                     let lake_dir = config.lake_dir.clone();
                     match tokio::task::spawn_blocking(move || {
                         crate::features::storage::LakeCompactor::default().compact_all(&lake_dir, 2)
@@ -151,6 +204,7 @@ impl IngestionOrchestrator {
                     .await
                     {
                         Ok(Ok(results)) if !results.is_empty() => {
+                            wm_cache.clear();
                             let merged: usize = results.iter().map(|r| r.files_compacted).sum();
                             info!("🗜️ Scheduled auto-compaction merged {} micro-chunks across {} partitions", merged, results.len());
                         }
@@ -180,6 +234,7 @@ impl IngestionOrchestrator {
             &self.config,
             &self.sub_manager,
             &self.status,
+            &self.watermark_cache,
             symbol_filter,
             source_filter,
             force,
@@ -188,20 +243,11 @@ impl IngestionOrchestrator {
     }
 }
 
-async fn run_gap_catch_up(
-    config: &LakehouseConfig,
-    sub_manager: &SubscriptionManager,
-    status_arc: &Arc<RwLock<OrchestratorStatus>>,
-) -> usize {
-    let summaries =
-        run_gap_catch_up_filtered(config, sub_manager, status_arc, None, None, false).await;
-    summaries.iter().map(|s| s.candles_ingested).sum()
-}
-
 async fn run_gap_catch_up_filtered(
     config: &LakehouseConfig,
     sub_manager: &SubscriptionManager,
     status_arc: &Arc<RwLock<OrchestratorStatus>>,
+    wm_cache: &Arc<WatermarkCache>,
     symbol_filter: Option<&str>,
     source_filter: Option<&str>,
     force: bool,
@@ -237,7 +283,7 @@ async fn run_gap_catch_up_filtered(
         force
     );
 
-    let engine = CatchUpEngine::new(config.clone());
+    let engine = CatchUpEngine::with_watermark_cache(config.clone(), wm_cache.clone());
     let mut all_summaries = Vec::new();
     let mut total_new = 0;
 

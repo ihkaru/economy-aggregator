@@ -1,5 +1,6 @@
 //! Historical batch catch-up engine for filling data gaps when container resumes after downtime.
 
+use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -8,7 +9,7 @@ use crate::core::subscription::SubscriptionItem;
 use crate::core::types::AssetClass;
 use crate::features::ingestion::binance_rest::BinanceRestFetcher;
 use crate::features::ingestion::economic_calendar::EconomicCalendarFetcher;
-use crate::features::ingestion::watermark::{WatermarkScanner, WatermarkStatus};
+use crate::features::ingestion::watermark::{WatermarkCache, WatermarkStatus};
 use crate::features::ingestion::yahoo_finance::YahooFinanceFetcher;
 use crate::features::storage::partition::PartitionResolver;
 use crate::features::storage::writer::LakeWriter;
@@ -28,12 +29,17 @@ pub struct CatchUpSummary {
 pub struct CatchUpEngine {
     config: LakehouseConfig,
     resolver: PartitionResolver,
+    watermark_cache: Arc<WatermarkCache>,
 }
 
 impl CatchUpEngine {
     pub fn new(config: LakehouseConfig) -> Self {
+        Self::with_watermark_cache(config, Arc::new(WatermarkCache::new()))
+    }
+
+    pub fn with_watermark_cache(config: LakehouseConfig, watermark_cache: Arc<WatermarkCache>) -> Self {
         let resolver = PartitionResolver::new(config.lake_dir.clone());
-        Self { config, resolver }
+        Self { config, resolver, watermark_cache }
     }
 
     /// Evaluates watermarks and pulls missing historical ranges for a subscription.
@@ -74,12 +80,10 @@ impl CatchUpEngine {
         }
 
         for tf in &sub.timeframes {
-            let watermark = WatermarkScanner::scan_watermark(
-                &self.config.lake_dir,
-                &sub.asset_class,
-                &sub.symbol,
-                tf,
-            );
+            let (lake_dir, ac, sym, tf_c, wm_cache) = (self.config.lake_dir.clone(), sub.asset_class.clone(), sub.symbol.clone(), tf.clone(), self.watermark_cache.clone());
+            let watermark = tokio::task::spawn_blocking(move || wm_cache.scan(&lake_dir, &ac, &sym, &tf_c))
+                .await
+                .unwrap_or_else(|_| WatermarkStatus { symbol: sub.symbol.clone(), asset_class: sub.asset_class.clone(), timeframe: tf.clone(), earliest_date: None, latest_timestamp_utc: None, latest_date: None, total_rows: 0, has_gap: true, gap_duration_days: 3650 });
 
             let needs_10y_expansion = sub.source.eq_ignore_ascii_case("yahoo")
                 && tf == "1d"
@@ -174,35 +178,14 @@ impl CatchUpEngine {
                     "1M" => crate::core::types::TimeFrame::MN1,
                     _ => crate::core::types::TimeFrame::D1,
                 };
-                let count = if watermark.gap_duration_days <= 5 {
-                    50
-                } else if watermark.gap_duration_days <= 30 {
-                    100
-                } else if watermark.gap_duration_days <= 90 {
-                    300
-                } else {
-                    500
-                };
+                let count = match watermark.gap_duration_days { ..=5 => 10, ..=30 => 35, ..=90 => 100, _ => 500 };
                 fetcher.fetch_bars(&sub.symbol, tf_enum, count).await
             }
             _ => {
                 let fetcher = YahooFinanceFetcher::default();
-                let range = if watermark.gap_duration_days <= 5 {
-                    "5d"
-                } else if watermark.gap_duration_days <= 30 {
-                    "1mo"
-                } else if watermark.gap_duration_days <= 90 {
-                    "3mo"
-                } else if watermark.gap_duration_days <= 180 {
-                    "6mo"
-                } else if watermark.gap_duration_days <= 365 {
-                    "1y"
-                } else if watermark.gap_duration_days <= 730 {
-                    "2y"
-                } else if watermark.gap_duration_days <= 1825 {
-                    "5y"
-                } else {
-                    "10y"
+                let range = match watermark.gap_duration_days {
+                    ..=5 => "5d", ..=30 => "1mo", ..=90 => "3mo", ..=180 => "6mo",
+                    ..=365 => "1y", ..=730 => "2y", ..=1825 => "5y", _ => "10y",
                 };
                 fetcher
                     .fetch_daily_bars(&sub.symbol, &sub.symbol, range)
@@ -212,21 +195,29 @@ impl CatchUpEngine {
 
         match result {
             Ok(candles) if !candles.is_empty() => {
-                let writer = LakeWriter::new(self.resolver.clone());
-                match writer.write_candles(&candles, asset_class) {
-                    Ok(paths) => {
-                        info!(
-                            "🚀 Catch-up SUCCESS for {} ({}): {} candles saved to {} chunk files",
-                            sub.symbol, timeframe, candles.len(), paths.len()
-                        );
+                let resolver = self.resolver.clone();
+                let write_res = tokio::task::spawn_blocking(move || {
+                    LakeWriter::new(resolver).write_candles_incremental(&candles, asset_class)
+                })
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::new(std::io::ErrorKind::Other, e)));
+                match write_res {
+                    Ok((changed, paths)) => {
+                        if changed > 0 {
+                            self.watermark_cache.invalidate(&sub.asset_class, &sub.symbol, timeframe);
+                            info!(
+                                "🚀 Catch-up SUCCESS for {} ({}): {} new/updated candle(s) across {} file(s)",
+                                sub.symbol, timeframe, changed, paths.len()
+                            );
+                        }
                         CatchUpSummary {
                             source: sub.source.clone(),
                             symbol: sub.symbol.clone(),
                             asset_class: sub.asset_class.clone(),
                             timeframe: timeframe.to_string(),
                             gap_days: watermark.gap_duration_days,
-                            candles_ingested: candles.len(),
-                            status: "caught_up".to_string(),
+                            candles_ingested: changed,
+                            status: if changed > 0 { "caught_up" } else { "up_to_date" }.to_string(),
                             error: None,
                         }
                     }

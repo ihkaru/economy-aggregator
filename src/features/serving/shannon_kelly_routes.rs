@@ -118,7 +118,7 @@ pub async fn upsert_shannon_kelly_pair_handler(
                 asset_class: ac.to_string(),
                 timeframes: vec!["1d".to_string()],
                 enabled: true,
-                poll_interval_secs: Some(300),
+                poll_interval_secs: Some(14_400),
                 created_at_utc: Utc::now().to_rfc3339(),
             })
             .is_ok()

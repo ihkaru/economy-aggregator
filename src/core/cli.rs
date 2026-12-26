@@ -181,8 +181,7 @@ async fn handle_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error + 
         fetcher.fetch_daily_bars(&raw_symbol, &canonical_symbol, &range).await?
     };
 
-    let files = writer.write_candles(&candles, asset_class)?;
-    let written_count = candles.len();
+    let (written_count, files) = writer.write_candles_incremental(&candles, asset_class)?;
     let file_paths: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
 
     let json = serde_json::json!({
@@ -239,8 +238,7 @@ async fn handle_backfill_all_weather(args: &[String]) -> Result<(), Box<dyn std:
 
         match res {
             Ok(candles) if !candles.is_empty() => {
-                let count = candles.len();
-                let files = writer.write_candles(&candles, asset_class)?;
+                let (count, files) = writer.write_candles_incremental(&candles, asset_class)?;
                 results.push(serde_json::json!({
                     "symbol": raw,
                     "canonical": canonical,

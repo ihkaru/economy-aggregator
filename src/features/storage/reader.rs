@@ -190,43 +190,82 @@ impl LakeReader {
             return Ok((0, None, None));
         }
 
-        // Sort ascending: oldest first, newest last
-        partitions.sort_by(|a, b| (a.year, a.month).cmp(&(b.year, b.month)));
+        // Sort deterministically so oldest/newest month and filename ordering are reproducible
+        partitions.sort_by(|a, b| (a.year, a.month, &a.path).cmp(&(b.year, b.month, &b.path)));
 
-        // Sum row count directly from Parquet file metadata footer (zero row decompression)
+        // Sum row counts sequentially from Parquet footers (avoids parallel random seek storms on HDDs)
         let total_rows: usize = partitions
-            .par_iter()
+            .iter()
             .map(|pf| {
-                if let Ok(file) = File::open(&pf.path) {
-                    if let Ok(builder) = ParquetRecordBatchReaderBuilder::try_new(file) {
-                        return builder.metadata().file_metadata().num_rows() as usize;
-                    }
-                }
-                0
+                File::open(&pf.path)
+                    .ok()
+                    .and_then(|file| ParquetRecordBatchReaderBuilder::try_new(file).ok())
+                    .map(|builder| builder.metadata().file_metadata().num_rows() as usize)
+                    .unwrap_or(0)
             })
             .sum();
 
-        let read_edge_date = |pf: &PartitionFile, pick_last: bool| -> Option<String> {
-            let file = File::open(&pf.path).ok()?;
-            let mut reader = ParquetRecordBatchReaderBuilder::try_new(file).ok()?.build().ok()?;
-            let mut edge = None;
-            while let Some(Ok(batch)) = reader.next() {
-                if let Ok(candles) = record_batch_to_candles(&batch) {
-                    if !pick_last {
-                        return candles.first().map(|c| c.timestamp_utc.format("%Y-%m-%d").to_string());
-                    }
-                    if let Some(c) = candles.last() {
-                        edge = Some(c.timestamp_utc.format("%Y-%m-%d").to_string());
-                    }
-                }
-            }
-            edge
+        let (first_ym, last_ym) = match (partitions.first(), partitions.last()) {
+            (Some(f), Some(l)) => ((f.year, f.month), (l.year, l.month)),
+            _ => return Ok((0, None, None)),
         };
+        let (mut first_ts, mut last_ts) = (None, None);
+        for pf in partitions.iter().filter(|pf| (pf.year, pf.month) == first_ym || (pf.year, pf.month) == last_ym) {
+            let ym = (pf.year, pf.month);
+            for c in Self::read_parquet_file(&pf.path) {
+                if ym == first_ym && first_ts.is_none_or(|t| c.timestamp_utc < t) { first_ts = Some(c.timestamp_utc); }
+                if ym == last_ym && last_ts.is_none_or(|t| c.timestamp_utc > t) { last_ts = Some(c.timestamp_utc); }
+            }
+        }
+        Ok((total_rows, first_ts.map(|t| t.format("%Y-%m-%d").to_string()), last_ts.map(|t| t.format("%Y-%m-%d").to_string())))
+    }
 
-        let first_date = partitions.first().and_then(|pf| read_edge_date(pf, false));
-        let last_date = partitions.last().and_then(|pf| read_edge_date(pf, true));
+    /// Reads only the latest `(year, month)` partition directory to return the newest candle in O(1) dir scans.
+    pub fn read_latest_candle(
+        lake_dir: &Path,
+        asset_class: Option<&str>,
+        symbol: &str,
+        timeframe: &str,
+    ) -> Result<Option<AggregatorCandle>, Box<dyn std::error::Error + Send + Sync>> {
+        let clean_symbol = symbol.to_uppercase().replace('/', "_").replace(':', "_");
+        let sym_dir = Self::resolve_symbol_dir(lake_dir, asset_class, &clean_symbol, timeframe)?;
+        let Some(month_dir) = sym_dir.exists().then(|| Self::find_latest_month_dir(&sym_dir)).flatten() else {
+            return Ok(None);
+        };
+        let mut best: Option<AggregatorCandle> = None;
+        for entry in std::fs::read_dir(&month_dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("parquet") { continue; }
+            for c in Self::read_parquet_file(&path) {
+                let newer = best.as_ref().is_none_or(|p| {
+                    c.timestamp_utc > p.timestamp_utc || (c.timestamp_utc == p.timestamp_utc && c.is_settled && !p.is_settled)
+                });
+                if newer { best = Some(c); }
+            }
+        }
+        Ok(best)
+    }
 
-        Ok((total_rows, first_date, last_date))
+    fn read_parquet_file(path: &Path) -> Vec<AggregatorCandle> {
+        let Ok(file) = File::open(path) else { return Vec::new() };
+        let Ok(mut reader) = ParquetRecordBatchReaderBuilder::try_new(file).and_then(|b| b.build()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Some(Ok(batch)) = reader.next() {
+            if let Ok(candles) = record_batch_to_candles(&batch) { out.extend(candles); }
+        }
+        out
+    }
+
+    fn find_latest_month_dir(sym_dir: &Path) -> Option<PathBuf> {
+        let max_child = |dir: &Path, prefix: &str| -> Option<PathBuf> {
+            std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| {
+                let p = e.path();
+                p.is_dir().then(|| p.file_name()?.to_str()?.strip_prefix(prefix)?.parse::<i32>().ok().map(|n| (n, p))).flatten()
+            }).max_by_key(|(n, _)| *n).map(|(_, p)| p)
+        };
+        max_child(&max_child(sym_dir, "year=")?, "month=")
     }
 
     /// Resolves the timeframe directory for a symbol, searching known asset classes if not specified.

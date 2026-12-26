@@ -80,7 +80,7 @@ pub async fn upsert_supply_chain_edge_handler(
             asset_class: "equities".to_string(),
             timeframes: vec!["1d".to_string()],
             enabled: true,
-            poll_interval_secs: Some(300),
+            poll_interval_secs: Some(14_400),
             created_at_utc: Utc::now().to_rfc3339(),
         });
     }

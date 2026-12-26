@@ -36,12 +36,9 @@ pub fn compute_lake_watermark_hash(lake_dir: &Path) -> String {
         })
         .collect();
     for (ac, sym) in [("equities", "SPY"), ("crypto", "BTCUSDT"), ("equities", "^MOVE")] {
-        let last = LakeReader::read_candles(lake_dir, Some(ac), sym, "1d", None, None)
+        let last = LakeReader::read_latest_candle(lake_dir, Some(ac), sym, "1d")
             .ok()
-            .and_then(|mut cs| {
-                cs.sort_by_key(|c| c.timestamp_utc);
-                cs.pop()
-            });
+            .flatten();
         let stamp = last
             .map(|c| format!("{}={:.6}", c.timestamp_utc.to_rfc3339(), c.close))
             .unwrap_or_else(|| "none".to_string());
